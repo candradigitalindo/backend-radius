@@ -138,8 +138,25 @@ services:
       - ../wa-radius/.env
     environment:
       - DATABASE_URL=postgresql://backend_radius:radius_secret_2024@db:5432/backend_radius?sslmode=disable
+      - NODE_OPTIONS=--max-old-space-size=384
     expose:
       - "3002"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3002/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       db:
         condition: service_healthy
