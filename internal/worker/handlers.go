@@ -443,19 +443,10 @@ func (h *Handlers) HandleCleanSessions(ctx context.Context, t *asynq.Task) error
 	}
 	if len(stale) > 0 {
 		log.Printf("[worker] clean-sessions tenant %s: %d stale session(s) terminated", p.TenantID, len(stale))
-		// Release IPAM IPs for customers whose sessions were cleaned up
-		if h.IPAMRepo != nil {
-			seen := make(map[string]bool)
-			for _, s := range stale {
-				if s.CustomerID == nil || seen[*s.CustomerID] {
-					continue
-				}
-				seen[*s.CustomerID] = true
-				if err := h.IPAMRepo.ReleaseAllByCustomerID(ctx, *s.CustomerID); err != nil {
-					log.Printf("[worker] clean-sessions: failed to release IPAM IP for customer %s: %v", *s.CustomerID, err)
-				}
-			}
-		}
+		// Missing accounting updates do not prove the NAS session has ended.
+		// Keep IPAM reservations so an unreachable NAS cannot leave a live IP
+		// available for another customer. Reconnect authentication reuses the
+		// reservation, including when an old session's Stop arrives late.
 		// A session stale in the DB may still be alive on the router (ghost
 		// <pppoe-...> interface that later collides into <pppoe-...-1> on
 		// redial). Send CoA Disconnect so the NAS converges with the DB.
@@ -473,9 +464,12 @@ func (h *Handlers) HandleCleanSessions(ctx context.Context, t *asynq.Task) error
 				if rt == nil || rt.CoAPort <= 0 || rt.RADIUSSecret == "" {
 					continue
 				}
-				addr := s.NASIPAddress
+				addr := rt.CoAAddress()
 				if addr == "" {
-					addr = rt.CoAAddress()
+					addr = s.NASIPAddress
+				}
+				if addr == "" {
+					continue
 				}
 				go func(addr string, port int, secret, user, sess string) {
 					if err := radius.DisconnectUser(addr, port, secret, user, sess); err != nil {
@@ -562,8 +556,8 @@ func (h *Handlers) HandleONTProvisionRetry(ctx context.Context, t *asynq.Task) e
 // HandleONTDiscover memindai GenieACS untuk menemukan perangkat baru yang belum terdaftar di DB.
 // Dipanggil secara periodik — perangkat baru otomatis masuk ke tabel ONT dengan status "discovered".
 // Dijalankan SEKALI secara global (bukan per-tenant) karena GenieACS adalah service bersama.
-// Tenant pertama yang aktif digunakan sebagai konteks awal; serial number dicek lintas semua tenant
-// sehingga tidak ada duplikat meskipun ada banyak tenant.
+// Kepemilikan tenant ditentukan dari tag/identitas perangkat, bukan tenant pertama.
+// Perangkat yang belum mempunyai pemilik tidak diklaim untuk tenant sembarang.
 func (h *Handlers) HandleONTDiscover(ctx context.Context, t *asynq.Task) error {
 	if h.GenieACSService == nil || h.ONTRepo == nil || h.SettingRepo == nil {
 		return nil
@@ -574,16 +568,7 @@ func (h *Handlers) HandleONTDiscover(ctx context.Context, t *asynq.Task) error {
 		return nil
 	}
 
-	tenants, err := h.TenantRepo.ListActive(ctx)
-	if err != nil {
-		return fmt.Errorf("ont-discover: list tenants: %w", err)
-	}
-	if len(tenants) == 0 {
-		return nil
-	}
-
-	defaultTenantID := tenants[0].ID
-	result, err := h.GenieACSService.DiscoverONTs(ctx, defaultTenantID)
+	result, err := h.GenieACSService.DiscoverONTsGlobal(ctx)
 	if err != nil {
 		return fmt.Errorf("ont-discover: %w", err)
 	}
@@ -653,6 +638,18 @@ func (h *Handlers) HandleExpireRewardClaims(ctx context.Context, t *asynq.Task) 
 	return nil
 }
 
+// calendarDaysUntil counts calendar days in loc from now to t (0 = same day,
+// negative = already past). Truncate(24h) can't be used for this: it rounds
+// to UTC midnight, which is 07:00 WIB, so an expiry between 00:00 and 06:59
+// WIB would land on the previous day and every reminder would fire a day early.
+func calendarDaysUntil(now, t time.Time, loc *time.Location) int {
+	y1, m1, d1 := now.In(loc).Date()
+	y2, m2, d2 := t.In(loc).Date()
+	from := time.Date(y1, m1, d1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(y2, m2, d2, 0, 0, 0, 0, time.UTC)
+	return int(to.Sub(from).Hours() / 24)
+}
+
 func (h *Handlers) HandleSubscriptionExpiryCheck(ctx context.Context, t *asynq.Task) error {
 	tenants, err := h.TenantRepo.ListExpiringSoon(ctx, 8)
 	if err != nil {
@@ -663,8 +660,8 @@ func (h *Handlers) HandleSubscriptionExpiryCheck(ctx context.Context, t *asynq.T
 		return nil
 	}
 
-	loc, _ := time.LoadLocation("Asia/Jakarta")
-	today := time.Now().In(loc).Truncate(24 * time.Hour)
+	loc := jakartaLocation()
+	now := time.Now()
 	salam := greetingByTimeWIB()
 
 	// Load templates once
@@ -682,8 +679,7 @@ func (h *Handlers) HandleSubscriptionExpiryCheck(ctx context.Context, t *asynq.T
 			continue
 		}
 
-		expiresLocal := tenant.PlanExpiresAt.In(loc).Truncate(24 * time.Hour)
-		daysLeft := int(expiresLocal.Sub(today).Hours() / 24)
+		daysLeft := calendarDaysUntil(now, *tenant.PlanExpiresAt, loc)
 
 		// Invoice muncul begitu tenant masuk jendela H-7 (dan tetap dijaga ada
 		// sampai H0/lewat) — bukan hanya pada tiga hari pengiriman WA persis,

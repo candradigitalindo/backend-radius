@@ -27,29 +27,29 @@ func (h *CustomerHandler) WithInvoiceService(svc *service.InvoiceService) *Custo
 }
 
 type createCustomerRequest struct {
-	Name             string   `json:"name"`
-	NIK              string   `json:"nik"`
-	Phone            string   `json:"phone"`
-	Email            string   `json:"email"`
-	Address          string   `json:"address"`
-	Latitude         *float64 `json:"latitude"`
-	Longitude        *float64 `json:"longitude"`
-	ConnectionType   string   `json:"connection_type"`
+	Name           string   `json:"name"`
+	NIK            string   `json:"nik"`
+	Phone          string   `json:"phone"`
+	Email          string   `json:"email"`
+	Address        string   `json:"address"`
+	Latitude       *float64 `json:"latitude"`
+	Longitude      *float64 `json:"longitude"`
+	ConnectionType string   `json:"connection_type"`
 	// PPPoE credentials opsional; kosong = digenerate otomatis oleh sistem
-	PPPoEUsername    string   `json:"pppoe_username"`
-	PPPoEPassword    string   `json:"pppoe_password"`
-	IPAddress        string   `json:"ip_address"`
-	PackageID        *string  `json:"package_id"`
-	RouterID         *string  `json:"router_id"`
-	ODPPortID        *string  `json:"odp_port_id"`
-	JoinDate         string   `json:"join_date"`
-	BillingType      string   `json:"billing_type"`
-	BillingProfileID *string  `json:"billing_profile_id"`
-	CustomPrice      *int64   `json:"custom_price"`
-	Discount         int64    `json:"discount"`
-	AdditionalFee    int64    `json:"additional_fee"`
-	FeeDescription   string   `json:"fee_description"`
-	Notes            string   `json:"notes"`
+	PPPoEUsername    string  `json:"pppoe_username"`
+	PPPoEPassword    string  `json:"pppoe_password"`
+	IPAddress        string  `json:"ip_address"`
+	PackageID        *string `json:"package_id"`
+	RouterID         *string `json:"router_id"`
+	ODPPortID        *string `json:"odp_port_id"`
+	JoinDate         string  `json:"join_date"`
+	BillingType      string  `json:"billing_type"`
+	BillingProfileID *string `json:"billing_profile_id"`
+	CustomPrice      *int64  `json:"custom_price"`
+	Discount         int64   `json:"discount"`
+	AdditionalFee    int64   `json:"additional_fee"`
+	FeeDescription   string  `json:"fee_description"`
+	Notes            string  `json:"notes"`
 	// FTTH / GenieACS: serial number perangkat ONT
 	SerialNumber string  `json:"serial_number"`
 	ONTVendor    *string `json:"ont_vendor"`
@@ -213,6 +213,9 @@ func (h *CustomerHandler) UpdateAccess(c *fiber.Ctx) error {
 	})
 	if err != nil {
 		return h.handleError(c, err)
+	}
+	if customer.DeviceSyncStatus == "pending" {
+		return c.Status(fiber.StatusAccepted).JSON(customer)
 	}
 
 	return c.JSON(customer)
@@ -422,7 +425,7 @@ func (h *CustomerHandler) handleError(c *fiber.Ctx, err error) error {
 	switch {
 	case errors.Is(err, service.ErrCustomerNotFound):
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
-	case errors.Is(err, service.ErrCustomerAlreadyActive),
+	case errors.Is(err, service.ErrCustomerUpdateConflict), errors.Is(err, service.ErrCustomerAlreadyActive),
 		errors.Is(err, service.ErrCustomerNotActive):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
 	case errors.Is(err, service.ErrCustomerCodeExists),

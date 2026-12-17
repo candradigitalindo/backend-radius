@@ -56,6 +56,9 @@ func (h *ONTHandler) Create(c *fiber.Ctx) error {
 		Notes:        req.Notes,
 	})
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal membuat ONT"})
 	}
 
@@ -68,6 +71,9 @@ func (h *ONTHandler) GetByID(c *fiber.Ctx) error {
 
 	ont, err := h.ontService.GetByID(c.Context(), tenantID, ontID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		if errors.Is(err, service.ErrONTNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -106,6 +112,9 @@ func (h *ONTHandler) Update(c *fiber.Ctx) error {
 		PerformedBy:  performedBy,
 	})
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		if errors.Is(err, service.ErrONTNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -137,6 +146,9 @@ func (h *ONTHandler) Unlink(c *fiber.Ctx) error {
 
 	ont, err := h.ontService.UnlinkCustomer(c.Context(), tenantID, ontID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		if errors.Is(err, service.ErrONTNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -162,6 +174,9 @@ func (h *ONTHandler) List(c *fiber.Ctx) error {
 
 	onts, total, err := h.ontService.List(c.Context(), tenantID, filter)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal memuat daftar ONT"})
 	}
 
@@ -179,6 +194,9 @@ func (h *ONTHandler) GetByCustomer(c *fiber.Ctx) error {
 
 	ont, err := h.ontService.GetByCustomerID(c.Context(), tenantID, customerID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Kesalahan server internal"})
 	}
 	if ont == nil {

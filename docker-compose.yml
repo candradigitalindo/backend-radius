@@ -192,6 +192,16 @@ services:
     restart: unless-stopped
     volumes:
       - acs_mongodata:/data/db
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 384M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - default
     healthcheck:
@@ -208,6 +218,16 @@ services:
     container_name: radius_genieacs_cwmp
     restart: unless-stopped
     command: ["genieacs-cwmp"]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 384M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - GENIEACS_MONGODB_CONNECTION_URL=mongodb://acs_mongo:27017/genieacs
       - GENIEACS_CWMP_INTERFACE=0.0.0.0
@@ -226,6 +246,16 @@ services:
     container_name: radius_genieacs_nbi
     restart: unless-stopped
     command: ["genieacs-nbi"]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 384M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - GENIEACS_MONGODB_CONNECTION_URL=mongodb://acs_mongo:27017/genieacs
       - GENIEACS_NBI_INTERFACE=0.0.0.0
@@ -246,6 +276,16 @@ services:
     container_name: radius_genieacs_fs
     restart: unless-stopped
     command: ["genieacs-fs"]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - GENIEACS_MONGODB_CONNECTION_URL=mongodb://acs_mongo:27017/genieacs
       - GENIEACS_FS_INTERFACE=0.0.0.0

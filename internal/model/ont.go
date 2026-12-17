@@ -65,6 +65,8 @@ type ONT struct {
 	Notes                            *string    `json:"notes,omitempty"`
 	LastOnlineAt                     *time.Time `json:"last_online_at,omitempty"`
 	ProvisionedAt                    *time.Time `json:"provisioned_at,omitempty"`
+	PPPoESyncRequired                bool       `json:"pppoe_sync_required"`
+	ACSOwnershipVerified             bool       `json:"acs_ownership_verified"`
 	CreatedAt                        time.Time  `json:"created_at"`
 	UpdatedAt                        time.Time  `json:"updated_at"`
 

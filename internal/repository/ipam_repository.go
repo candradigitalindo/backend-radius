@@ -67,6 +67,24 @@ func NewIPAMRepository(db *pgxpool.Pool) IPAMRepository {
 	return &ipamRepository{db: db}
 }
 
+// Pool rows are not a sufficient lock: overlapping pools can contain distinct
+// rows for the same address. Serialize reservation changes within each tenant,
+// before taking customer/address locks, and take fresh snapshots after waiting.
+func lockIPAMTenant(ctx context.Context, tx pgx.Tx, tenantID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "ipam-tenant:"+strings.TrimSpace(tenantID))
+	return err
+}
+
+func ipAddressConflicts(ctx context.Context, tx pgx.Tx, tenantID, customerID, address string) (bool, error) {
+	var conflict bool
+	err := tx.QueryRow(ctx, `SELECT
+		EXISTS (SELECT 1 FROM radius_sessions WHERE tenant_id = $1 AND status = 'active' AND framed_ip = $3 AND customer_id IS DISTINCT FROM $2)
+		OR EXISTS (SELECT 1 FROM customers WHERE tenant_id = $1 AND id != $2 AND ip_address = $3)
+		OR EXISTS (SELECT 1 FROM ip_addresses WHERE tenant_id = $1 AND address = $3 AND status = 'assigned' AND customer_id IS DISTINCT FROM $2)
+	`, tenantID, customerID, address).Scan(&conflict)
+	return conflict, err
+}
+
 func (r *ipamRepository) CreatePool(ctx context.Context, pool *model.IPPool) error {
 	pool.ID = id.New()
 	now := time.Now()
@@ -358,6 +376,24 @@ func (r *ipamRepository) AssignAddress(ctx context.Context, tenantID, addrID, cu
 		return fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	if err := lockIPAMTenant(ctx, tx, tenantID); err != nil {
+		return fmt.Errorf("lock IPAM tenant: %w", err)
+	}
+	var lockedCustomer string
+	if err := tx.QueryRow(ctx, `SELECT id FROM customers WHERE id = $1 AND tenant_id = $2 FOR UPDATE`, customerID, tenantID).Scan(&lockedCustomer); err != nil {
+		return fmt.Errorf("lock customer: %w", err)
+	}
+	var address string
+	if err := tx.QueryRow(ctx, `SELECT address FROM ip_addresses WHERE id = $1 AND tenant_id = $2 AND status = 'available' FOR UPDATE`, addrID, tenantID).Scan(&address); err != nil {
+		return fmt.Errorf("ip address not available for assignment: %w", err)
+	}
+	conflict, err := ipAddressConflicts(ctx, tx, tenantID, customerID, address)
+	if err != nil {
+		return fmt.Errorf("check IP reservation conflicts: %w", err)
+	}
+	if conflict {
+		return fmt.Errorf("ip address %s is already in use by another customer", address)
+	}
 
 	result, err := tx.Exec(ctx, `
 		UPDATE ip_addresses SET customer_id = $1, status = 'assigned', assigned_at = $2, updated_at = $2
@@ -371,34 +407,58 @@ func (r *ipamRepository) AssignAddress(ctx context.Context, tenantID, addrID, cu
 	}
 
 	// Update pool used_ips counter within the same transaction
-	_, _ = tx.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		UPDATE ip_pools SET used_ips = (
 			SELECT COUNT(*) FROM ip_addresses WHERE pool_id = (SELECT pool_id FROM ip_addresses WHERE id = $1) AND status = 'assigned'
 		) WHERE id = (SELECT pool_id FROM ip_addresses WHERE id = $1)
 	`, addrID)
+	if err != nil {
+		return fmt.Errorf("update pool count: %w", err)
+	}
 
 	return tx.Commit(ctx)
 }
 
 func (r *ipamRepository) ReleaseAddress(ctx context.Context, tenantID, addrID string) error {
 	now := time.Now()
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	if err := lockIPAMTenant(ctx, tx, tenantID); err != nil {
+		return fmt.Errorf("lock IPAM tenant: %w", err)
+	}
+	var inUse bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM ip_addresses a JOIN radius_sessions rs ON rs.tenant_id = a.tenant_id AND rs.framed_ip = a.address
+		WHERE a.id = $1 AND a.tenant_id = $2 AND a.status = 'assigned' AND rs.status = 'active'
+	)`, addrID, tenantID).Scan(&inUse); err != nil {
+		return err
+	}
+	if inUse {
+		return fmt.Errorf("ip address is still used by an active session")
+	}
 	query := `
 		UPDATE ip_addresses SET customer_id = NULL, status = 'available', assigned_at = NULL, updated_at = $1
 		WHERE id = $2 AND tenant_id = $3 AND status = 'assigned'
 	`
-	_, err := r.db.Exec(ctx, query, now, addrID, tenantID)
+	_, err = tx.Exec(ctx, query, now, addrID, tenantID)
 	if err != nil {
 		return err
 	}
 
 	// Update pool used_ips counter
-	_, _ = r.db.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		UPDATE ip_pools SET used_ips = (
 			SELECT COUNT(*) FROM ip_addresses WHERE pool_id = (SELECT pool_id FROM ip_addresses WHERE id = $1) AND status = 'assigned'
 		) WHERE id = (SELECT pool_id FROM ip_addresses WHERE id = $1)
 	`, addrID)
+	if err != nil {
+		return fmt.Errorf("update pool count: %w", err)
+	}
 
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (r *ipamRepository) FindAvailable(ctx context.Context, tenantID, poolID string) (*model.IPAddress, error) {
@@ -587,17 +647,72 @@ func (r *ipamRepository) ReleaseAllByCustomerIDExcept(ctx context.Context, custo
 	return nil
 }
 
-// ReleaseAndAssign atomically releases ANY previously assigned IPs for the customer
-// across ALL pools, then assigns the next available IP from the target pool.
-// This prevents IP accumulation when a router reconnects and RADIUS re-authenticates.
+// ReleaseAndAssign keeps an existing reservation in the target pool, or atomically
+// allocates a replacement. The customer lock makes repeated/concurrent Access-
+// Requests idempotent, including the interval before Accounting-Start arrives.
 func (r *ipamRepository) ReleaseAndAssign(ctx context.Context, tenantID, poolID, customerID string) (*model.IPAddress, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	if err := lockIPAMTenant(ctx, tx, tenantID); err != nil {
+		return nil, fmt.Errorf("lock IPAM tenant: %w", err)
+	}
 
 	now := time.Now()
+	var lockedCustomer string
+	if err := tx.QueryRow(ctx, `SELECT id FROM customers WHERE id = $1 AND tenant_id = $2 FOR UPDATE`, customerID, tenantID).Scan(&lockedCustomer); err != nil {
+		return nil, fmt.Errorf("lock customer: %w", err)
+	}
+
+	var existing model.IPAddress
+	err = tx.QueryRow(ctx, `
+		SELECT id, tenant_id, pool_id, address, customer_id, status, notes, assigned_at, created_at, updated_at
+		FROM ip_addresses WHERE tenant_id = $1 AND pool_id = $2 AND customer_id = $3 AND status = 'assigned'
+		ORDER BY assigned_at DESC NULLS LAST, id LIMIT 1 FOR UPDATE
+	`, tenantID, poolID, customerID).Scan(
+		&existing.ID, &existing.TenantID, &existing.PoolID, &existing.Address, &existing.CustomerID,
+		&existing.Status, &existing.Notes, &existing.AssignedAt, &existing.CreatedAt, &existing.UpdatedAt,
+	)
+	if err == nil {
+		conflict, err := ipAddressConflicts(ctx, tx, tenantID, customerID, existing.Address)
+		if err != nil {
+			return nil, fmt.Errorf("check existing reservation conflicts: %w", err)
+		}
+		if conflict {
+			return nil, fmt.Errorf("ip reservation %s conflicts with another customer", existing.Address)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("commit existing reservation: %w", err)
+		}
+		return &existing, nil
+	}
+	if err != pgx.ErrNoRows {
+		return nil, fmt.Errorf("find existing reservation: %w", err)
+	}
+
+	// Lock the replacement before releasing anything. Pool exhaustion must keep
+	// the old reservations intact so a live/reconnecting NAS cannot lose its IP.
+	var a model.IPAddress
+	err = tx.QueryRow(ctx, `
+		SELECT a.id, a.tenant_id, a.pool_id, a.address, a.customer_id, a.status, a.notes, a.assigned_at, a.created_at, a.updated_at
+		FROM ip_addresses a
+		WHERE a.tenant_id = $1 AND a.pool_id = $2 AND a.status = 'available'
+		  AND NOT EXISTS (SELECT 1 FROM radius_sessions rs WHERE rs.tenant_id = $1 AND rs.status = 'active' AND rs.framed_ip = a.address)
+		  AND NOT EXISTS (SELECT 1 FROM customers c WHERE c.tenant_id = $1 AND c.id != $3 AND c.ip_address = a.address)
+		  AND NOT EXISTS (SELECT 1 FROM ip_addresses other WHERE other.tenant_id = $1 AND other.address = a.address AND other.status = 'assigned' AND other.customer_id IS DISTINCT FROM $3)
+		ORDER BY inet(a.address), a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED
+	`, tenantID, poolID, customerID).Scan(
+		&a.ID, &a.TenantID, &a.PoolID, &a.Address, &a.CustomerID,
+		&a.Status, &a.Notes, &a.AssignedAt, &a.CreatedAt, &a.UpdatedAt,
+	)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find available: %w", err)
+	}
 
 	// Collect all pool IDs that will be affected by the release (for counter update).
 	affectedRows, err := tx.Query(ctx, `
@@ -618,10 +733,11 @@ func (r *ipamRepository) ReleaseAndAssign(ctx context.Context, tenantID, poolID,
 	}
 	affectedRows.Close()
 
-	// Release ALL previously assigned IPs for this customer across ALL pools.
+	// Keep reservations that are still backed by a live session on another pool.
 	_, err = tx.Exec(ctx, `
-		UPDATE ip_addresses SET customer_id = NULL, status = 'available', assigned_at = NULL, updated_at = $1
-		WHERE customer_id = $2 AND status = 'assigned'
+		UPDATE ip_addresses a SET customer_id = NULL, status = 'available', assigned_at = NULL, updated_at = $1
+		WHERE a.customer_id = $2 AND a.status = 'assigned'
+		  AND NOT EXISTS (SELECT 1 FROM radius_sessions rs WHERE rs.customer_id = $2 AND rs.status = 'active' AND rs.framed_ip = a.address)
 	`, now, customerID)
 	if err != nil {
 		return nil, fmt.Errorf("release old ips: %w", err)
@@ -629,35 +745,14 @@ func (r *ipamRepository) ReleaseAndAssign(ctx context.Context, tenantID, poolID,
 
 	// Update used_ips counters for all previously affected pools.
 	for _, pid := range affectedPools {
-		_, _ = tx.Exec(ctx, `
+		_, err = tx.Exec(ctx, `
 			UPDATE ip_pools SET used_ips = (
 				SELECT COUNT(*) FROM ip_addresses WHERE pool_id = $1 AND status = 'assigned'
 			) WHERE id = $1
 		`, pid)
-	}
-
-	// Find and lock the next available IP atomically
-	// Exclude IPs currently in use by active RADIUS sessions to prevent duplicates
-	var a model.IPAddress
-	err = tx.QueryRow(ctx, `
-		SELECT id, tenant_id, pool_id, address, customer_id, status, notes, assigned_at, created_at, updated_at
-		FROM ip_addresses
-		WHERE tenant_id = $1 AND pool_id = $2 AND status = 'available'
-		  AND address NOT IN (SELECT framed_ip FROM radius_sessions WHERE status = 'active' AND framed_ip IS NOT NULL AND framed_ip != '')
-		ORDER BY inet(address)
-		LIMIT 1
-		FOR UPDATE SKIP LOCKED
-	`, tenantID, poolID).Scan(
-		&a.ID, &a.TenantID, &a.PoolID, &a.Address, &a.CustomerID,
-		&a.Status, &a.Notes, &a.AssignedAt, &a.CreatedAt, &a.UpdatedAt,
-	)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			// No available IPs; commit the release and return nil
-			_ = tx.Commit(ctx)
-			return nil, nil
+		if err != nil {
+			return nil, fmt.Errorf("update old pool count: %w", err)
 		}
-		return nil, fmt.Errorf("find available: %w", err)
 	}
 
 	// Assign the IP to the customer
@@ -670,11 +765,14 @@ func (r *ipamRepository) ReleaseAndAssign(ctx context.Context, tenantID, poolID,
 	}
 
 	// Update pool counter
-	_, _ = tx.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		UPDATE ip_pools SET used_ips = (
 			SELECT COUNT(*) FROM ip_addresses WHERE pool_id = $1 AND status = 'assigned'
 		) WHERE id = $1
 	`, poolID)
+	if err != nil {
+		return nil, fmt.Errorf("update pool count: %w", err)
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit tx: %w", err)
@@ -691,7 +789,7 @@ func (r *ipamRepository) FindPoolByRouterID(ctx context.Context, routerID string
 		SELECT id, tenant_id, name, network, COALESCE(gateway,''), COALESCE(dns_primary,''), COALESCE(dns_secondary,''),
 		       router_id, total_ips, used_ips, COALESCE(notes,''), created_at, updated_at
 		FROM ip_pools WHERE router_id = $1
-		LIMIT 1
+		ORDER BY created_at, id LIMIT 1
 	`
 	var p model.IPPool
 	err := r.db.QueryRow(ctx, query, routerID).Scan(

@@ -42,7 +42,7 @@ type PortalHandler struct {
 
 // GenieACSProvisioner is a minimal interface for portal device management.
 type GenieACSProvisioner interface {
-	GetDeviceStatus(ctx context.Context, tenantID, ontID string) (*service.DeviceInfo, error)
+	GetDeviceStatus(ctx context.Context, tenantID, serial string) (*service.DeviceInfo, error)
 	SetWiFiSSID(ctx context.Context, tenantID, ontID, ssid, password, security string) error
 	RebootDevice(ctx context.Context, tenantID, ontID string) error
 }
@@ -114,7 +114,7 @@ func (h *PortalHandler) GetDevice(c *fiber.Ctx) error {
 	if h.genieacsSvc == nil {
 		return c.JSON(fiber.Map{"data": ont})
 	}
-	status, err := h.genieacsSvc.GetDeviceStatus(c.Context(), tenantID, ont.ID)
+	status, err := h.genieacsSvc.GetDeviceStatus(service.WithACSCustomer(c.Context(), customer.ID), tenantID, ont.SerialNumber)
 	if err != nil || status == nil {
 		return c.JSON(fiber.Map{"data": ont})
 	}
@@ -136,18 +136,24 @@ func (h *PortalHandler) SetDeviceWiFi(c *fiber.Ctx) error {
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Format request tidak valid"})
 	}
-	if req.SSID == "" || len(req.Password) < 8 {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "SSID wajib diisi dan password minimal 8 karakter"})
+	if len(req.SSID) == 0 || len(req.SSID) > 32 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "SSID harus 1-32 byte"})
+	}
+	if req.Password != "" && (len(req.Password) < 8 || len(req.Password) > 63) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Password WiFi harus 8-63 karakter atau kosong untuk mempertahankan password"})
+	}
+	if h.ontRepo == nil || h.genieacsSvc == nil {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Layanan perangkat tidak tersedia"})
 	}
 
 	ont, err := h.ontRepo.FindByCustomerID(c.Context(), tenantID, customer.ID)
 	if err != nil || ont == nil {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Perangkat tidak ditemukan"})
 	}
-	if h.genieacsSvc == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Layanan perangkat tidak tersedia"})
-	}
-	if err := h.genieacsSvc.SetWiFiSSID(c.Context(), tenantID, ont.ID, req.SSID, req.Password, "11i"); err != nil {
+	if err := h.genieacsSvc.SetWiFiSSID(service.WithACSCustomer(c.Context(), customer.ID), tenantID, ont.ID, req.SSID, req.Password, ""); err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal mengubah WiFi: " + err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Pengaturan WiFi berhasil diperbarui"})
@@ -168,7 +174,10 @@ func (h *PortalHandler) RebootDevice(c *fiber.Ctx) error {
 	if h.genieacsSvc == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Layanan perangkat tidak tersedia"})
 	}
-	if err := h.genieacsSvc.RebootDevice(c.Context(), tenantID, ont.ID); err != nil {
+	if err := h.genieacsSvc.RebootDevice(service.WithACSCustomer(c.Context(), customer.ID), tenantID, ont.ID); err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal merestart perangkat: " + err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Perangkat sedang direstart, mohon tunggu beberapa saat"})

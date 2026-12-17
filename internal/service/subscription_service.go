@@ -258,17 +258,16 @@ func (s *SubscriptionService) ConfirmPayment(ctx context.Context, orderID string
 	order.PaymentMethod = paymentMethod
 	order.PaymentRef = paymentRef
 
-	// Calculate starts_at: from now or from current expiry (if extending)
 	tenant, err := s.tenantRepo.FindByID(ctx, order.TenantID)
 	if err != nil {
 		return nil, err
 	}
 
-	startsAt := now
-	if tenant != nil && tenant.PlanExpiresAt != nil && tenant.PlanExpiresAt.After(now) {
-		startsAt = *tenant.PlanExpiresAt
+	var currentExpiry *time.Time
+	if tenant != nil {
+		currentExpiry = tenant.PlanExpiresAt
 	}
-	expiresAt := startsAt.AddDate(0, order.DurationMonths, 0)
+	startsAt, expiresAt := subscriptionPeriod(now, currentExpiry, order.DurationMonths)
 	order.StartsAt = &startsAt
 	order.ExpiresAt = &expiresAt
 
@@ -362,32 +361,47 @@ func (s *SubscriptionService) AdminUpdateOrder(ctx context.Context, orderID stri
 		order.ExpiresAt = input.ExpiresAt
 	}
 
+	// Marking an order paid (e.g. the one-click "Lunas" for a bank transfer)
+	// usually carries no dates — fill them in before saving so the order
+	// history shows when it was paid and which period it covers, not just the
+	// tenant's plan_expires_at.
+	becamePaid := order.Status == "paid" && prevStatus != "paid"
+	if becamePaid {
+		now := time.Now()
+		if order.PaidAt == nil {
+			order.PaidAt = &now
+		}
+		if order.StartsAt == nil || order.ExpiresAt == nil {
+			// Extend from the current expiry so marking an order paid never
+			// shortens an already-active subscription (mirrors ConfirmPayment).
+			var currentExpiry *time.Time
+			if tenant, terr := s.tenantRepo.FindByID(ctx, order.TenantID); terr == nil && tenant != nil {
+				currentExpiry = tenant.PlanExpiresAt
+			}
+			startsAt, expiresAt := subscriptionPeriod(now, currentExpiry, order.DurationMonths)
+			if order.StartsAt != nil {
+				// Only the start was given — derive the end from it.
+				startsAt = *order.StartsAt
+				expiresAt = startsAt.AddDate(0, order.DurationMonths, 0)
+			}
+			if order.ExpiresAt != nil {
+				expiresAt = *order.ExpiresAt
+			}
+			order.StartsAt = &startsAt
+			order.ExpiresAt = &expiresAt
+		}
+	}
+
 	if err := s.subRepo.UpdateOrder(ctx, order); err != nil {
 		return nil, err
 	}
 
 	// When status changes to paid, activate the plan on the tenant
-	if order.Status == "paid" && prevStatus != "paid" {
+	if becamePaid {
 		plan, err := s.subRepo.FindPlanByID(ctx, order.PlanID)
 		if err == nil && plan != nil {
-			now := time.Now()
-			var startsAt, expiresAt time.Time
-			if order.StartsAt != nil && order.ExpiresAt != nil {
-				// Explicit dates provided — respect them.
-				startsAt = *order.StartsAt
-				expiresAt = *order.ExpiresAt
-			} else {
-				// Extend from the current expiry so marking an order paid never
-				// shortens an already-active subscription (mirrors ConfirmPayment).
-				startsAt = now
-				if tenant, terr := s.tenantRepo.FindByID(ctx, order.TenantID); terr == nil &&
-					tenant != nil && tenant.PlanExpiresAt != nil && tenant.PlanExpiresAt.After(now) {
-					startsAt = *tenant.PlanExpiresAt
-				}
-				expiresAt = startsAt.AddDate(0, order.DurationMonths, 0)
-			}
-			_ = s.activatePlan(ctx, order.TenantID, plan, &startsAt, &expiresAt)
-			go s.sendPaymentConfirmationWA(order, plan, &expiresAt)
+			_ = s.activatePlan(ctx, order.TenantID, plan, order.StartsAt, order.ExpiresAt)
+			go s.sendPaymentConfirmationWA(order, plan, order.ExpiresAt)
 		}
 	}
 
@@ -426,22 +440,45 @@ func (s *SubscriptionService) AdminCreateOrder(ctx context.Context, tenantID, pl
 	return order, nil
 }
 
+// renewalWindowDays is how far ahead of plan_expires_at the renewal cycle
+// opens — it matches the ListExpiringSoon lookahead the expiry check uses.
+const renewalWindowDays = 8
+
+// subscriptionPeriod returns the period a newly paid order covers: it starts
+// at the tenant's current expiry when that is still in the future (an early
+// renewal extends, never shortens, the active subscription), otherwise now.
+func subscriptionPeriod(now time.Time, currentExpiry *time.Time, durationMonths int) (startsAt, expiresAt time.Time) {
+	startsAt = now
+	if currentExpiry != nil && currentExpiry.After(now) {
+		startsAt = *currentExpiry
+	}
+	return startsAt, startsAt.AddDate(0, durationMonths, 0)
+}
+
+// renewalOrderReusable reports whether an existing pending order can stand in
+// as the tenant's renewal invoice: either it was created in the current
+// renewal window (the auto-renewal itself, or a plan switch the tenant chose
+// for this cycle), or it already bills the same plan and cadence the renewal
+// would. Anything else is an order abandoned in an earlier cycle — reusing it
+// would renew the tenant onto the wrong plan (e.g. a stale 1-month Starter
+// for a yearly Growth subscriber).
+func renewalOrderReusable(o model.SubscriptionOrder, planID string, durationMonths int, planExpiresAt *time.Time) bool {
+	if planExpiresAt != nil && !o.CreatedAt.Before(planExpiresAt.AddDate(0, 0, -renewalWindowDays)) {
+		return true
+	}
+	return o.PlanID == planID && o.DurationMonths == durationMonths
+}
+
 // EnsureRenewalOrder returns the tenant's current pending subscription order,
 // auto-creating one for their active plan if none exists yet. Called by the
 // H-7/H-1/H0 expiry reminders so an invoice already sits in the tenant's
 // Langganan page — payable through the exact same order + "Bayar Sekarang"
 // flow as a manual Subscribe, instead of a bare WhatsApp text with nothing
-// to click. Idempotent: a tenant with an existing pending order (whether
-// auto- or self-created) is returned as-is, never duplicated.
+// to click. Idempotent: a usable pending order (whether auto- or
+// self-created, see renewalOrderReusable) is returned as-is, never
+// duplicated. Stale pending orders from earlier cycles are expired first,
+// since Subscribe allows only one pending order per tenant.
 func (s *SubscriptionService) EnsureRenewalOrder(ctx context.Context, tenantID string) (order *model.SubscriptionOrder, created bool, err error) {
-	pending, _, err := s.subRepo.ListOrders(ctx, tenantID, repository.OrderFilter{Status: "pending", Page: 1, PerPage: 1})
-	if err != nil {
-		return nil, false, err
-	}
-	if len(pending) > 0 {
-		return &pending[0], false, nil
-	}
-
 	tenant, err := s.tenantRepo.FindByID(ctx, tenantID)
 	if err != nil {
 		return nil, false, err
@@ -468,6 +505,26 @@ func (s *SubscriptionService) EnsureRenewalOrder(ctx context.Context, tenantID s
 	}
 	if duration != 1 && duration != 12 {
 		duration = plan.DurationMonths
+	}
+
+	pending, _, err := s.subRepo.ListOrders(ctx, tenantID, repository.OrderFilter{Status: "pending", Page: 1, PerPage: 20})
+	if err != nil {
+		return nil, false, err
+	}
+	for i := range pending {
+		if renewalOrderReusable(pending[i], plan.ID, duration, tenant.PlanExpiresAt) {
+			return &pending[i], false, nil
+		}
+	}
+	for i := range pending {
+		stale := &pending[i]
+		stale.Status = "expired"
+		stale.Notes = strings.TrimSpace(stale.Notes + "\nKedaluwarsa otomatis: digantikan invoice perpanjangan paket " + plan.Name)
+		if err := s.subRepo.UpdateOrder(ctx, stale); err != nil {
+			return nil, false, fmt.Errorf("expire stale order %s: %w", stale.ID, err)
+		}
+		log.Printf("[subscription] order pending lama %s (%s %d bln) tenant %s dikedaluwarsakan sebelum membuat invoice perpanjangan",
+			stale.ID, stale.PlanName, stale.DurationMonths, tenantID)
 	}
 
 	newOrder, err := s.AdminCreateOrder(ctx, tenantID, plan.ID, duration)

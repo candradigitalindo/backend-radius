@@ -20,16 +20,17 @@ import (
 )
 
 var (
-	ErrCustomerNotFound      = errors.New("Pelanggan tidak ditemukan")
-	ErrCustomerCodeExists    = errors.New("Kode pelanggan sudah ada")
-	ErrPPPoEUsernameExists   = errors.New("Username PPPoE sudah ada")
-	ErrPPPoEUsernameInvalid  = errors.New("Username PPPoE tidak valid: gunakan 3-50 karakter huruf, angka, atau @ . _ - tanpa spasi")
-	ErrPPPoEPasswordInvalid  = errors.New("Password PPPoE tidak valid: gunakan 4-50 karakter tanpa spasi")
-	ErrCustomerAlreadyActive = errors.New("Pelanggan sudah aktif")
-	ErrCustomerNotActive     = errors.New("Pelanggan tidak aktif")
-	ErrCustomerLimitReached  = errors.New("Batas jumlah pelanggan telah tercapai, upgrade paket untuk menambah lebih banyak pelanggan")
-	ErrODPPortInvalid        = errors.New("Port ODP tidak ditemukan atau bukan milik tenant ini")
-	ErrODPPortTaken          = errors.New("Port ODP sudah dipakai pelanggan lain")
+	ErrCustomerUpdateConflict = repository.ErrCustomerUpdateConflict
+	ErrCustomerNotFound       = errors.New("Pelanggan tidak ditemukan")
+	ErrCustomerCodeExists     = errors.New("Kode pelanggan sudah ada")
+	ErrPPPoEUsernameExists    = errors.New("Username PPPoE sudah ada")
+	ErrPPPoEUsernameInvalid   = errors.New("Username PPPoE tidak valid: gunakan 3-50 karakter huruf, angka, atau @ . _ - tanpa spasi")
+	ErrPPPoEPasswordInvalid   = errors.New("Password PPPoE tidak valid: gunakan 4-50 karakter tanpa spasi")
+	ErrCustomerAlreadyActive  = errors.New("Pelanggan sudah aktif")
+	ErrCustomerNotActive      = errors.New("Pelanggan tidak aktif")
+	ErrCustomerLimitReached   = errors.New("Batas jumlah pelanggan telah tercapai, upgrade paket untuk menambah lebih banyak pelanggan")
+	ErrODPPortInvalid         = errors.New("Port ODP tidak ditemukan atau bukan milik tenant ini")
+	ErrODPPortTaken           = errors.New("Port ODP sudah dipakai pelanggan lain")
 )
 
 type customerInvoiceRepository interface {
@@ -692,6 +693,7 @@ func (s *CustomerService) UpdateAccess(ctx context.Context, tenantID, customerID
 	if customer == nil {
 		return nil, ErrCustomerNotFound
 	}
+	oldCustomer := *customer
 
 	oldRouterID := stringPtrValue(customer.RouterID)
 	newRouterID := oldRouterID
@@ -705,10 +707,6 @@ func (s *CustomerService) UpdateAccess(ctx context.Context, tenantID, customerID
 	if input.PPPoEPassword != "" && input.PPPoEPassword != customer.PPPoEPassword {
 		credentialsChanged = true
 	}
-	if oldRouterID != newRouterID || credentialsChanged {
-		s.disconnectCustomer(ctx, customer)
-	}
-
 	if input.ConnectionType != "" {
 		customer.ConnectionType = input.ConnectionType
 	}
@@ -763,7 +761,43 @@ func (s *CustomerService) UpdateAccess(ctx context.Context, tenantID, customerID
 		}
 	}
 
-	return s.customerRepo.FindByID(ctx, tenantID, customerID)
+	updated, err := s.customerRepo.FindByID(ctx, tenantID, customerID)
+	if err != nil {
+		return nil, err
+	}
+	if updated == nil {
+		return nil, ErrCustomerNotFound
+	}
+	deviceSyncPending := false
+	if s.ontRepo != nil {
+		ont, lookupErr := s.ontRepo.FindByCustomerID(ctx, tenantID, customerID)
+		if lookupErr != nil {
+			deviceSyncPending = credentialsChanged
+		} else if ont != nil && (credentialsChanged || ont.PPPoESyncRequired) {
+			deviceSyncPending = true
+			if s.genieacsSvc != nil {
+				syncErr := s.genieacsSvc.SetPPPoECredentials(WithACSCustomer(ctx, customerID), tenantID, ont.ID, customer.PPPoEUsername, customer.PPPoEPassword)
+				if syncErr == nil {
+					// Only clear the durable retry flag if these credentials still
+					// belong to this ONT's current customer after the device reply.
+					syncErr = s.ontRepo.CompletePPPoESync(ctx, tenantID, ont.ID, customer.PPPoEUsername, customer.PPPoEPassword)
+				}
+				deviceSyncPending = syncErr != nil
+			}
+			if !deviceSyncPending {
+				updated.DeviceSyncStatus = "synced"
+			}
+		}
+	}
+	if deviceSyncPending {
+		updated.DeviceSyncStatus = "pending"
+		updated.DeviceSyncMessage = "Akses tersimpan. Kredensial modem menunggu konfirmasi perangkat dan akan dicoba kembali otomatis."
+	} else if oldRouterID != newRouterID || credentialsChanged {
+		// A rejected DB update must never disconnect the working session. For
+		// managed ONTs, wait until their new credentials have been confirmed.
+		s.disconnectCustomer(ctx, &oldCustomer)
+	}
+	return updated, nil
 }
 
 func (s *CustomerService) UpdateServicePackage(ctx context.Context, tenantID, customerID string, input UpdateCustomerServiceInput) (*model.Customer, error) {

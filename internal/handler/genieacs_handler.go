@@ -33,10 +33,13 @@ func (h *GenieACSHandler) ListDevices(c *fiber.Ctx) error {
 		}
 	}
 
-	devices, err := h.genieacsService.ListDevices(c.Context(), query)
+	tenantID, _ := c.Locals("tenant_id").(string)
+	devices, err := h.genieacsService.ListDevices(c.Context(), tenantID, query)
 	if err != nil {
-		// Return empty array when GenieACS is unreachable
-		return c.JSON(fiber.Map{"data": []interface{}{}})
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "ACS belum dapat dihubungi"})
 	}
 
 	return c.JSON(fiber.Map{"data": devices})
@@ -45,9 +48,13 @@ func (h *GenieACSHandler) ListDevices(c *fiber.Ctx) error {
 func (h *GenieACSHandler) ListTasks(c *fiber.Ctx) error {
 	device := c.Query("device")
 
-	tasks, err := h.genieacsService.ListTasks(c.Context(), device)
+	tenantID, _ := c.Locals("tenant_id").(string)
+	tasks, err := h.genieacsService.ListTasks(c.Context(), tenantID, device)
 	if err != nil {
-		return c.JSON(fiber.Map{"data": []interface{}{}})
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "ACS belum dapat dihubungi"})
 	}
 
 	return c.JSON(fiber.Map{"data": tasks})
@@ -56,8 +63,12 @@ func (h *GenieACSHandler) ListTasks(c *fiber.Ctx) error {
 func (h *GenieACSHandler) GetDevice(c *fiber.Ctx) error {
 	deviceID := c.Params("id")
 
-	device, err := h.genieacsService.GetDevice(c.Context(), deviceID)
+	tenantID, _ := c.Locals("tenant_id").(string)
+	device, err := h.genieacsService.GetDevice(c.Context(), tenantID, deviceID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		if errors.Is(err, service.ErrGenieACSDeviceNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -73,6 +84,9 @@ func (h *GenieACSHandler) SyncONT(c *fiber.Ctx) error {
 
 	ont, err := h.genieacsService.SyncONT(c.Context(), tenantID, ontID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		if errors.Is(err, service.ErrONTNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -154,6 +168,14 @@ func (r setWiFiRequest) validate() error {
 		return errors.New("SSID wajib diisi")
 	}
 
+	if len(r.SSID) > 32 {
+		return errors.New("SSID maksimal 32 byte")
+	}
+	switch r.Security {
+	case "", "None", "WPA", "11i", "WPAand11i":
+	default:
+		return errors.New("Mode keamanan WiFi tidak didukung")
+	}
 	if r.Security == "None" {
 		return nil
 	}
@@ -219,6 +241,9 @@ func (h *GenieACSHandler) GetDiagnostics(c *fiber.Ctx) error {
 
 	info, err := h.genieacsService.GetDeviceDiagnostics(c.Context(), tenantID, ontID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		if errors.Is(err, service.ErrONTNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -239,6 +264,9 @@ func (h *GenieACSHandler) GetDeviceBySerial(c *fiber.Ctx) error {
 
 	device, err := h.genieacsService.GetDeviceBySerial(c.Context(), tenantID, serial)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		if errors.Is(err, service.ErrONTNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Perangkat tidak ditemukan"})
 		}
@@ -257,6 +285,9 @@ func (h *GenieACSHandler) GetDeviceStatus(c *fiber.Ctx) error {
 
 	info, err := h.genieacsService.GetDeviceStatus(c.Context(), tenantID, serial)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		if errors.Is(err, service.ErrONTNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Perangkat tidak ditemukan"})
 		}
@@ -317,6 +348,9 @@ func (h *GenieACSHandler) ONTDashboard(c *fiber.Ctx) error {
 
 	items, err := h.genieacsService.GetONTDashboard(c.Context(), tenantID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal mengambil dashboard perangkat"})
 	}
 
@@ -361,6 +395,9 @@ func (h *GenieACSHandler) BulkProvision(c *fiber.Ctx) error {
 
 	result, err := h.genieacsService.BulkProvision(c.Context(), tenantID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal menjalankan bulk provisioning"})
 	}
 
@@ -374,6 +411,9 @@ func (h *GenieACSHandler) DiscoverONTs(c *fiber.Ctx) error {
 
 	result, err := h.genieacsService.DiscoverONTs(c.Context(), tenantID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal menjalankan discovery perangkat"})
 	}
 
@@ -384,9 +424,15 @@ func (h *GenieACSHandler) DiscoverONTs(c *fiber.Ctx) error {
 // menggunakan PPPoE username dari parameter TR-069 perangkat.
 func (h *GenieACSHandler) AutoMatchONTs(c *fiber.Ctx) error {
 	tenantID, _ := c.Locals("tenant_id").(string)
+	if tenantID == "" {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Tenant diperlukan"})
+	}
 
 	result, err := h.genieacsService.AutoMatchONTs(c.Context(), tenantID)
 	if err != nil {
+		if handled, response := acsActionError(c, err); handled {
+			return response
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal menjalankan auto-match perangkat"})
 	}
 

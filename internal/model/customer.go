@@ -48,7 +48,9 @@ type Customer struct {
 	ODPPort *ODPPort `json:"odp_port,omitempty"`
 
 	// Computed fields - not stored in DB
-	ACSURL         *string        `json:"acs_url,omitempty"`
-	CurrentInvoice *Invoice       `json:"current_invoice,omitempty"`
-	ActiveSession  *RadiusSession `json:"active_session,omitempty"`
+	ACSURL            *string        `json:"acs_url,omitempty"`
+	CurrentInvoice    *Invoice       `json:"current_invoice,omitempty"`
+	ActiveSession     *RadiusSession `json:"active_session,omitempty"`
+	DeviceSyncStatus  string         `json:"device_sync_status,omitempty"`
+	DeviceSyncMessage string         `json:"message,omitempty"`
 }

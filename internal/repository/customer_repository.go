@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"github.com/candrasyahputra/radius-server/internal/model"
 	"github.com/candrasyahputra/radius-server/internal/pkg/id"
 )
+
+var ErrCustomerUpdateConflict = errors.New("Data pelanggan berubah; muat ulang sebelum menyimpan perubahan akses")
 
 type CustomerRepository interface {
 	FindByPPPoEUsername(ctx context.Context, tenantID, username string) (*model.Customer, error)
@@ -248,7 +251,40 @@ func (r *customerRepository) FindByID(ctx context.Context, tenantID, customerID 
 }
 
 func (r *customerRepository) Update(ctx context.Context, customer *model.Customer) error {
-	customer.UpdatedAt = time.Now()
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var oldUsername, oldPassword string
+	var oldUpdatedAt time.Time
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(pppoe_username,''),COALESCE(pppoe_password,''),COALESCE(updated_at,'0001-01-01 00:00:00+00'::timestamptz) FROM customers WHERE id=$1 AND tenant_id=$2 FOR UPDATE`, customer.ID, customer.TenantID).Scan(&oldUsername, &oldPassword, &oldUpdatedAt); err != nil {
+		return err
+	}
+	credentialsChanged := oldUsername != customer.PPPoEUsername || oldPassword != customer.PPPoEPassword
+	if credentialsChanged && !customer.UpdatedAt.IsZero() && !customer.UpdatedAt.Truncate(time.Microsecond).Equal(oldUpdatedAt) {
+		return ErrCustomerUpdateConflict
+	}
+	if credentialsChanged {
+		// Use the same customer-before-ONT lock order as assignment changes.
+		rows, err := tx.Query(ctx, `SELECT id FROM onts WHERE customer_id = $1 AND tenant_id = $2 ORDER BY id FOR UPDATE`, customer.ID, customer.TenantID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var ontID string
+			if err := rows.Scan(&ontID); err != nil {
+				rows.Close()
+				return err
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	customer.UpdatedAt = time.Now().Truncate(time.Microsecond)
 	query := `
 		UPDATE customers SET
 			customer_code = $1, name = $2, nik = $3, phone = $4, email = $5, address = $6,
@@ -263,7 +299,7 @@ func (r *customerRepository) Update(ctx context.Context, customer *model.Custome
 			updated_at = $29, reseller_id = $30
 		WHERE id = $31 AND tenant_id = $32
 	`
-	_, err := r.db.Exec(ctx, query,
+	_, err = tx.Exec(ctx, query,
 		customer.CustomerCode, customer.Name, customer.NIK, customer.Phone, customer.Email, customer.Address,
 		customer.Latitude, customer.Longitude, customer.ConnectionType,
 		customer.PPPoEUsername, customer.PPPoEPassword, customer.IPAddress,
@@ -276,7 +312,18 @@ func (r *customerRepository) Update(ctx context.Context, customer *model.Custome
 		customer.UpdatedAt, customer.ResellerID,
 		customer.ID, customer.TenantID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if credentialsChanged {
+		// Persist the retry request with the credentials so a process restart or
+		// unavailable ACS cannot lose the required device update. Invalidate ONT
+		// snapshots already held by refresh/provision workers at the same time.
+		if _, err := tx.Exec(ctx, `UPDATE onts SET pppoe_sync_required = TRUE, provisioned_at = NULL, updated_at = clock_timestamp() WHERE customer_id = $1 AND tenant_id = $2`, customer.ID, customer.TenantID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *customerRepository) Delete(ctx context.Context, tenantID, customerID string) error {
@@ -530,23 +577,44 @@ func (r *customerRepository) FindByPPPoEUsername(ctx context.Context, tenantID, 
 }
 
 func (r *customerRepository) FindByPPPoEUsernameGlobal(ctx context.Context, username string) (*model.Customer, error) {
-	query := `SELECT id, tenant_id, customer_code, name, pppoe_username, status FROM customers WHERE pppoe_username = $1 LIMIT 1`
-	var c model.Customer
-	err := r.db.QueryRow(ctx, query, username).Scan(&c.ID, &c.TenantID, &c.CustomerCode, &c.Name, &c.PPPoEUsername, &c.Status)
+	rows, err := r.db.Query(ctx, `SELECT id, tenant_id, customer_code, name, pppoe_username, status FROM customers WHERE pppoe_username=$1 LIMIT 2`, username)
 	if err != nil {
 		return nil, err
 	}
-	return &c, nil
+	defer rows.Close()
+	var result *model.Customer
+	for rows.Next() {
+		var c model.Customer
+		if err := rows.Scan(&c.ID, &c.TenantID, &c.CustomerCode, &c.Name, &c.PPPoEUsername, &c.Status); err != nil {
+			return nil, err
+		}
+		if result != nil {
+			return nil, fmt.Errorf("PPPoE username ownership is ambiguous")
+		}
+		result = &c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, pgx.ErrNoRows
+	}
+	return result, nil
 }
 
 func (r *customerRepository) FindByActiveSessionIP(ctx context.Context, ip string) (*model.Customer, error) {
 	query := `
-		SELECT c.id, c.tenant_id, c.customer_code, c.name, c.pppoe_username, c.status
-		FROM radius_sessions rs
-		JOIN customers c ON c.id = rs.customer_id
-		WHERE rs.framed_ip = $1 AND rs.ended_at IS NULL
-		ORDER BY rs.started_at DESC
-		LIMIT 1
+		WITH candidates AS (
+			SELECT DISTINCT c.id, c.tenant_id, c.customer_code, c.name,
+			       COALESCE(c.pppoe_username, '') AS pppoe_username, c.status
+			FROM radius_sessions rs
+			JOIN customers c ON c.id = rs.customer_id AND c.tenant_id = rs.tenant_id
+			WHERE rs.framed_ip = $1 AND rs.ended_at IS NULL AND rs.status = 'active'
+			  AND COALESCE(rs.updated_at, rs.started_at) >= CURRENT_TIMESTAMP - INTERVAL '30 minutes'
+		)
+		SELECT id, tenant_id, customer_code, name, pppoe_username, status
+		FROM candidates
+		WHERE (SELECT COUNT(*) FROM candidates) = 1
 	`
 	var c model.Customer
 	err := r.db.QueryRow(ctx, query, ip).Scan(&c.ID, &c.TenantID, &c.CustomerCode, &c.Name, &c.PPPoEUsername, &c.Status)

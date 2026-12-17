@@ -5,13 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/candrasyahputra/radius-server/internal/model"
 	"github.com/candrasyahputra/radius-server/internal/repository"
 )
 
 var (
-	ErrONTNotFound = errors.New("ONT tidak ditemukan")
+	ErrONTNotFound               = errors.New("ONT tidak ditemukan")
+	ErrONTSerialConflict         = repository.ErrONTSerialConflict
+	ErrONTCustomerTenantMismatch = repository.ErrONTCustomerTenantMismatch
+	ErrONTAssignmentConflict     = repository.ErrONTAssignmentConflict
+	ErrONTInvalidSerial          = repository.ErrONTInvalidSerial
 )
 
 type ONTService struct {
@@ -50,13 +55,14 @@ type UpdateONTInput struct {
 
 func (s *ONTService) Create(ctx context.Context, input CreateONTInput) (*model.ONT, error) {
 	ont := &model.ONT{
-		TenantID:     input.TenantID,
-		SerialNumber: input.SerialNumber,
-		CustomerID:   input.CustomerID,
-		Vendor:       input.Vendor,
-		Model:        input.Model,
-		Status:       "active",
-		Notes:        input.Notes,
+		TenantID:          input.TenantID,
+		SerialNumber:      strings.TrimSpace(input.SerialNumber),
+		CustomerID:        input.CustomerID,
+		Vendor:            input.Vendor,
+		Model:             input.Model,
+		Status:            "active",
+		Notes:             input.Notes,
+		PPPoESyncRequired: input.CustomerID != nil,
 	}
 
 	if err := s.ontRepo.Create(ctx, ont); err != nil {
@@ -88,10 +94,12 @@ func (s *ONTService) Update(ctx context.Context, tenantID, ontID string, input U
 	// Detect customer transfer: old customer_id != new customer_id.
 	oldCustomerID := ont.CustomerID
 	newCustomerID := input.CustomerID
-	customerChanged := !ptrEqual(oldCustomerID, newCustomerID) &&
+	bindingChanged := !ptrEqual(oldCustomerID, newCustomerID)
+	customerChanged := bindingChanged &&
 		(oldCustomerID != nil && newCustomerID != nil)
+	serialChanged := ont.SerialNumber != strings.TrimSpace(input.SerialNumber)
 
-	ont.SerialNumber = input.SerialNumber
+	ont.SerialNumber = strings.TrimSpace(input.SerialNumber)
 	ont.CustomerID = input.CustomerID
 	ont.Vendor = input.Vendor
 	ont.Model = input.Model
@@ -99,8 +107,13 @@ func (s *ONTService) Update(ctx context.Context, tenantID, ontID string, input U
 	ont.Notes = input.Notes
 
 	// When transferred to a new customer the device must be re-provisioned.
-	if customerChanged {
+	if bindingChanged || serialChanged {
 		ont.ProvisionedAt = nil
+		ont.PPPoESyncRequired = newCustomerID != nil
+		clearONTPrivateCache(ont)
+	}
+	if serialChanged {
+		ont.ACSOwnershipVerified = false
 	}
 
 	if err := s.ontRepo.Update(ctx, ont); err != nil {
@@ -150,6 +163,18 @@ func ptrEqual(a, b *string) bool {
 	return *a == *b
 }
 
+func clearONTPrivateCache(ont *model.ONT) {
+	ont.LastKnownWiFiSSID = nil
+	ont.LastKnownWiFiPassword = nil
+	ont.LastKnownWiFiSecurity = nil
+	ont.LastKnownWiFiSource = nil
+	ont.LastKnownWiFiUpdatedAt = nil
+	ont.LastKnownConnectedHosts = nil
+	ont.LastKnownConnectedHostCount = nil
+	ont.LastKnownConnectedHostsSource = nil
+	ont.LastKnownConnectedHostsUpdatedAt = nil
+}
+
 func (s *ONTService) Delete(ctx context.Context, tenantID, ontID string) error {
 	ont, err := s.ontRepo.FindByID(ctx, tenantID, ontID)
 	if err != nil {
@@ -171,7 +196,13 @@ func (s *ONTService) UnlinkCustomer(ctx context.Context, tenantID, ontID string)
 	if ont == nil {
 		return nil, ErrONTNotFound
 	}
-	if err := s.ontRepo.UnlinkFromCustomer(ctx, ont.ID); err != nil {
+	ont.CustomerID = nil
+	ont.ODPPortID = nil
+	ont.Status = "discovered"
+	ont.ProvisionedAt = nil
+	ont.PPPoESyncRequired = false
+	clearONTPrivateCache(ont)
+	if err := s.ontRepo.Update(ctx, ont); err != nil {
 		return nil, err
 	}
 	return s.ontRepo.FindByID(ctx, tenantID, ontID)

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"math/big"
 	"strings"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/candrasyahputra/radius-server/internal/pkg/genieacs"
 	"github.com/candrasyahputra/radius-server/internal/pkg/whatsapp"
 	"github.com/candrasyahputra/radius-server/internal/repository"
+	"github.com/jackc/pgx/v5"
 )
 
 var (
@@ -89,21 +89,83 @@ type ONTDashboardItem struct {
 }
 
 // ListDevices lists all GenieACS-managed devices, optionally filtered.
-func (s *GenieACSService) ListDevices(ctx context.Context, query string) ([]genieacs.Device, error) {
-	return s.client.ListDevices(ctx, query)
-}
-
-// ListTasks lists tasks from GenieACS, optionally filtered by device.
-func (s *GenieACSService) ListTasks(ctx context.Context, device string) ([]genieacs.Task, error) {
-	query := ""
-	if device != "" {
-		query = fmt.Sprintf(`{"device":"%s"}`, device)
+func (s *GenieACSService) ListDevices(ctx context.Context, tenantID, query string) ([]genieacs.Device, error) {
+	serials, err := s.ontRepo.FindAllSerialNumbers(ctx, tenantID)
+	if err != nil {
+		return nil, err
 	}
-	return s.client.ListTasks(ctx, query)
+	if len(serials) == 0 {
+		return []genieacs.Device{}, nil
+	}
+	scoped, err := tenantDeviceQuery(serials, query)
+	if err != nil {
+		return nil, err
+	}
+	devices, err := s.client.ListDevices(ctx, scoped)
+	if err != nil {
+		return nil, err
+	}
+	owned := make([]genieacs.Device, 0, len(devices))
+	for _, d := range devices {
+		if !serials[d.SerialNumber] {
+			continue
+		}
+		allowed := true
+		for _, tag := range d.Tags {
+			if strings.HasPrefix(tag, "tenant:") && tag != "tenant:"+tenantID {
+				allowed = false
+			}
+		}
+		if allowed {
+			registered, lookupErr := s.ontRepo.FindBySerialNumberGlobal(ctx, d.SerialNumber)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if registered != nil && registered.TenantID == tenantID && registered.ACSOwnershipVerified {
+				owned = append(owned, d)
+			}
+		}
+	}
+	return owned, nil
 }
 
-// GetDevice gets a single device from GenieACS.
-func (s *GenieACSService) GetDevice(ctx context.Context, deviceID string) (*genieacs.Device, error) {
+func (s *GenieACSService) ListTasks(ctx context.Context, tenantID, deviceID string) ([]genieacs.Task, error) {
+	devices, err := s.ListDevices(ctx, tenantID, "")
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(devices))
+	owned := make(map[string]bool)
+	for _, d := range devices {
+		if deviceID == "" || d.ID == deviceID {
+			ids = append(ids, d.ID)
+			owned[d.ID] = true
+		}
+	}
+	if deviceID != "" && !owned[deviceID] {
+		return nil, ErrONTNotFound
+	}
+	if len(ids) == 0 {
+		return []genieacs.Task{}, nil
+	}
+	raw, err := json.Marshal(map[string]any{"device": map[string]any{"$in": ids}})
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := s.client.ListTasks(ctx, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	result := make([]genieacs.Task, 0, len(tasks))
+	for _, t := range tasks {
+		if owned[t.Device] {
+			result = append(result, t)
+		}
+	}
+	return result, nil
+}
+
+func (s *GenieACSService) GetDevice(ctx context.Context, tenantID, deviceID string) (*genieacs.Device, error) {
 	device, err := s.client.GetDevice(ctx, deviceID)
 	if err != nil {
 		return nil, err
@@ -111,7 +173,14 @@ func (s *GenieACSService) GetDevice(ctx context.Context, deviceID string) (*geni
 	if device == nil {
 		return nil, ErrGenieACSDeviceNotFound
 	}
-	return device, nil
+	ont, err := s.getOwnedONTBySerial(ctx, tenantID, device.SerialNumber)
+	if err != nil {
+		return nil, err
+	}
+	if device.ID != deviceID {
+		return nil, ErrONTNotFound
+	}
+	return s.ownedDevice(ctx, tenantID, ont)
 }
 
 // SyncONT syncs optical power readings and metadata from GenieACS to the ONT record.
@@ -124,7 +193,7 @@ func (s *GenieACSService) SyncONT(ctx context.Context, tenantID, ontID string) (
 		return nil, ErrONTNotFound
 	}
 
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
 		return nil, fmt.Errorf("genieacs sync: %w", err)
 	}
@@ -132,16 +201,16 @@ func (s *GenieACSService) SyncONT(ctx context.Context, tenantID, ontID string) (
 		return nil, ErrGenieACSDeviceNotFound
 	}
 
-	// Extract optical power from TR-069 parameters if available
-	if rxParam, ok := device.Parameters["InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPONInterfaceConfig.RXPower"]; ok {
-		if val, ok := rxParam.Value.(float64); ok {
-			ont.RxPower = &val
-		}
+	info := &DeviceInfo{}
+	populateDeviceMetrics(device, info)
+	if info.RxPower != nil {
+		ont.RxPower = info.RxPower
 	}
-	if txParam, ok := device.Parameters["InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPONInterfaceConfig.TXPower"]; ok {
-		if val, ok := txParam.Value.(float64); ok {
-			ont.TxPower = &val
-		}
+	if info.TxPower != nil {
+		ont.TxPower = info.TxPower
+	}
+	if t, err := time.Parse(time.RFC3339Nano, device.LastInform); err == nil {
+		ont.LastOnlineAt = &t
 	}
 
 	if err := s.ontRepo.Update(ctx, ont); err != nil {
@@ -160,7 +229,7 @@ func (s *GenieACSService) RebootDevice(ctx context.Context, tenantID, ontID stri
 		return ErrONTNotFound
 	}
 
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
 		return fmt.Errorf("genieacs reboot: %w", err)
 	}
@@ -168,8 +237,10 @@ func (s *GenieACSService) RebootDevice(ctx context.Context, tenantID, ontID stri
 		return ErrGenieACSDeviceNotFound
 	}
 
-	_, err = s.client.Reboot(ctx, device.ID)
-	return err
+	task, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+		return s.client.Reboot(commandCtx, device.ID)
+	})
+	return taskCompleted(task, err)
 }
 
 func normalizeWiFiSecurity(password, security string) string {
@@ -224,7 +295,7 @@ func (s *GenieACSService) SetWiFiSSID(ctx context.Context, tenantID, ontID, ssid
 		return ErrONTNotFound
 	}
 
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
 		return fmt.Errorf("genieacs wifi: %w", err)
 	}
@@ -232,8 +303,14 @@ func (s *GenieACSService) SetWiFiSSID(ctx context.Context, tenantID, ontID, ssid
 		return ErrGenieACSDeviceNotFound
 	}
 
+	security, err = currentWiFiSecurity(device, security)
+	if err != nil {
+		return err
+	}
 	params := buildWiFiParams(ssid, password, security)
-	_, err = s.client.SetParameterValues(ctx, device.ID, params)
+	task, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+		return s.client.SetParameterValues(commandCtx, device.ID, params)
+	})
 	if err != nil {
 		return err
 	}
@@ -242,7 +319,7 @@ func (s *GenieACSService) SetWiFiSSID(ctx context.Context, tenantID, ontID, ssid
 			return fmt.Errorf("genieacs wifi cache: %w", err)
 		}
 	}
-	return nil
+	return taskCompleted(task, nil)
 }
 
 // ProvisionONT performs initial provisioning:
@@ -258,103 +335,98 @@ func (s *GenieACSService) ProvisionONT(ctx context.Context, tenantID, ontID stri
 	if ont == nil {
 		return ErrONTNotFound
 	}
-
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
-		return fmt.Errorf("genieacs provision: %w", err)
+		return err
 	}
-	if device == nil {
-		return ErrGenieACSDeviceNotFound
-	}
-
-	// Tag the device with the tenant ID for multi-tenant isolation
-	if err := s.client.AddTag(ctx, device.ID, "tenant:"+tenantID); err != nil {
+	if _, err = s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+		return &genieacs.Task{Completed: true}, s.client.AddTag(commandCtx, device.ID, "tenant:"+tenantID)
+	}); err != nil {
 		return fmt.Errorf("genieacs tag: %w", err)
 	}
-
-	// Push PPPoE credentials to WAN interface if customer is linked — TAPI hanya
-	// untuk perangkat yang belum punya PPPoE username terkonfigurasi. Perangkat
-	// pelanggan aktif sudah punya PPPoE yang jalan (justru itu yang dipakai untuk
-	// auto-match); menimpanya ke instance .1 yang salah (F460 aktif di .2) bisa
-	// memutus internet mereka — pola kegagalan yang sama seperti overwrite WiFi.
-	if ont.Customer != nil && ont.Customer.PPPoEUsername != "" && findPPPoEUsername(device) == "" {
-		params := []genieacs.TaskParam{
-			{
-				Name:  "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username",
-				Value: ont.Customer.PPPoEUsername,
-				Type:  "xsd:string",
-			},
-			{
-				Name:  "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Password",
-				Value: ont.Customer.PPPoEPassword,
-				Type:  "xsd:string",
-			},
-			{
-				Name:  "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Enable",
-				Value: true,
-				Type:  "xsd:boolean",
-			},
+	if ont.Customer != nil && ont.Customer.PPPoEUsername != "" {
+		username := findPPPoEUsername(device)
+		if username != "" && username != ont.Customer.PPPoEUsername && !ont.PPPoESyncRequired {
+			return ErrACSCredentialsMismatch
 		}
-		if _, err := s.client.SetParameterValues(ctx, device.ID, params); err != nil {
-			return fmt.Errorf("genieacs provision pppoe: %w", err)
+		// Safety guard: if the ONT already has an active WAN ExternalIPAddress (online PPPoE)
+		// and explicit PPPoE sync was NOT requested, never overwrite PPPoE credentials automatically.
+		if (username == "" && findExternalIP(device) == "") || ont.PPPoESyncRequired {
+			base, err := selectPPPoEBase(device, ont.Customer.PPPoEUsername)
+			if err != nil {
+				return err
+			}
+			task, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+				return s.client.SetParameterValues(commandCtx, device.ID, pppParams(base, ont.Customer.PPPoEUsername, ont.Customer.PPPoEPassword, true))
+			})
+			if err := taskCompleted(task, err); err != nil {
+				return err
+			}
+			if ont.PPPoESyncRequired {
+				if err := s.ontRepo.CompletePPPoESync(ctx, tenantID, ont.ID, ont.Customer.PPPoEUsername, ont.Customer.PPPoEPassword); err != nil {
+					return err
+				}
+				ont, err = s.ontRepo.FindByID(ctx, tenantID, ontID)
+				if err != nil {
+					return err
+				}
+				if ont == nil {
+					return ErrONTNotFound
+				}
+				if ont.PPPoESyncRequired {
+					return ErrACSProvisionPending
+				}
+			}
 		}
 	}
-
-	// Auto-set WiFi SSID/password dari data pelanggan — HANYA untuk perangkat yang
-	// benar-benar belum pernah dikonfigurasi (SSID kosong DI PERANGKAT). Menimpa SSID
-	// yang sudah dipersonalisasi pelanggan = kredensial WiFi pelanggan hilang.
-	//
-	// PENTING: jangan percaya nilai SSID dari cache GenieACS begitu saja. Saat
-	// fast-provision berjalan tepat setelah discovery, parameter WLAN sering BELUM
-	// ter-cache (Inform awal tak memuat SSID) sehingga cache mengembalikan "" padahal
-	// perangkat sebenarnya punya SSID → dulu ini menyebabkan overwrite. Karena itu kita
-	// paksa GenieACS membaca SSID real dari perangkat (blocking) dulu, dan hanya
-	// menetapkan default bila perangkat MENJAWAB dan SSID-nya memang kosong.
 	const ssidPath = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID"
 	defaultSSID, defaultPass := s.buildDefaultWiFi(ont)
 	autoWiFiApplied := false
 	if defaultSSID != "" {
-		responded := s.client.RefreshSpecificParams(ctx, device.ID, []string{ssidPath}, 8000)
-		if responded {
-			// Perangkat menjawab — ambil ulang nilai SSID terkini dari GenieACS.
-			if fresh, ferr := s.client.GetDevice(ctx, device.ID); ferr == nil && fresh != nil {
-				device = fresh
-			}
-			currentSSID := genieStrVal(device.GetNestedValue(ssidPath))
-			if currentSSID == "" {
-				// Perangkat benar-benar polos → aman menetapkan default.
-				if _, werr := s.client.SetParameterValues(ctx, device.ID, buildWiFiParams(defaultSSID, defaultPass, "11i")); werr == nil {
-					updateLastKnownWiFiFromSetRequest(ont, defaultSSID, defaultPass, "11i")
-					autoWiFiApplied = true
-				}
-			} else {
-				// SSID sudah ada di perangkat — jangan sentuh, rekam sebagai last-known.
-				updateLastKnownWiFiFromSetRequest(ont, currentSSID, "", "")
-				setOptionalString(&ont.LastKnownWiFiSource, "device_actual")
-			}
+		if !s.refreshONTParams(ctx, tenantID, ont, device.ID, []string{ssidPath}, 8000) {
+			return ErrACSProvisionPending
 		}
-		// responded == false → perangkat offline / tak menjawab. Kita TIDAK bisa
-		// memastikan SSID kosong, jadi JANGAN menyentuh WiFi sama sekali (fail-safe).
+		fresh, err := s.client.GetDevice(ctx, device.ID)
+		if err != nil {
+			return fmt.Errorf("genieacs confirm wifi: %w", err)
+		}
+		if fresh == nil {
+			return ErrGenieACSDeviceNotFound
+		}
+		value := fresh.GetNestedValue(ssidPath)
+		currentSSID, known := value.(string)
+		if !known {
+			return ErrACSProvisionPending
+		}
+		if currentSSID == "" {
+			task, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+				return s.client.SetParameterValues(commandCtx, device.ID, buildWiFiParams(defaultSSID, defaultPass, "11i"))
+			})
+			if err := taskCompleted(task, err); err != nil {
+				return err
+			}
+			updateLastKnownWiFiFromSetRequest(ont, defaultSSID, defaultPass, "11i")
+			autoWiFiApplied = true
+		} else {
+			// Observing an SSID does not make an unreported password authoritative.
+			setOptionalString(&ont.LastKnownWiFiSSID, currentSSID)
+		}
 	}
-
-	// Refresh all device data from TR-069
-	if _, err = s.client.RefreshObject(ctx, device.ID, "InternetGatewayDevice."); err != nil {
-		return fmt.Errorf("genieacs provision refresh: %w", err)
+	task, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+		return s.client.RefreshObject(commandCtx, device.ID, "InternetGatewayDevice")
+	})
+	if err := taskCompleted(task, err); err != nil {
+		return err
 	}
-
-	// Mark ONT as provisioned
 	now := time.Now()
 	ont.ProvisionedAt = &now
+	ont.PPPoESyncRequired = false
 	if err := s.ontRepo.Update(ctx, ont); err != nil {
 		return fmt.Errorf("genieacs provision save: %w", err)
 	}
-
-	// Notify customer via WA with WiFi credentials — hanya jika kita memang baru
-	// menetapkan WiFi baru, bukan saat SSID lama dipertahankan.
 	if autoWiFiApplied && ont.Customer != nil {
 		go s.sendWiFiCredentialsWA(context.Background(), ont.TenantID, ont.Customer, defaultSSID, defaultPass)
 	}
-
 	return nil
 }
 
@@ -405,12 +477,16 @@ func (s *GenieACSService) DeprovisionONT(ctx context.Context, tenantID, ontID st
 	if err != nil || ont == nil {
 		return nil // already gone, nothing to do
 	}
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil || device == nil {
 		return nil
 	}
 	// Remove tenant tag
-	_ = s.client.RemoveTag(ctx, device.ID, "tenant:"+tenantID)
+	if _, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+		return &genieacs.Task{Completed: true}, s.client.RemoveTag(commandCtx, device.ID, "tenant:"+tenantID)
+	}); err != nil {
+		return err
+	}
 	// Reset WiFi to a blank/random state so old credentials are gone
 	newPass := "changeme" // placeholder — customer will set via portal
 	newSSID := ont.SerialNumber
@@ -436,29 +512,27 @@ func (s *GenieACSService) SetPPPoECredentials(ctx context.Context, tenantID, ont
 	if ont == nil {
 		return ErrONTNotFound
 	}
-
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	if _, restricted := ctx.Value(acsCustomerKey{}).(string); restricted {
+		if !acsCustomerOwns(ctx, ont) || ont.Customer == nil || ont.Customer.PPPoEUsername != username || ont.Customer.PPPoEPassword != password {
+			return repository.ErrONTAssignmentConflict
+		}
+	}
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
-		return fmt.Errorf("genieacs set pppoe: %w", err)
+		return err
 	}
-	if device == nil {
-		return ErrGenieACSDeviceNotFound
+	expected := ""
+	if ont.Customer != nil {
+		expected = ont.Customer.PPPoEUsername
 	}
-
-	params := []genieacs.TaskParam{
-		{
-			Name:  "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username",
-			Value: username,
-			Type:  "xsd:string",
-		},
-		{
-			Name:  "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Password",
-			Value: password,
-			Type:  "xsd:string",
-		},
+	base, err := selectPPPoEBase(device, expected)
+	if err != nil {
+		return err
 	}
-	_, err = s.client.SetParameterValues(ctx, device.ID, params)
-	return err
+	task, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+		return s.client.SetParameterValues(commandCtx, device.ID, pppParams(base, username, password, false))
+	})
+	return taskCompleted(task, err)
 }
 
 // GetDeviceDiagnostics reads diagnostic data from a device.
@@ -471,7 +545,7 @@ func (s *GenieACSService) GetDeviceDiagnostics(ctx context.Context, tenantID, on
 		return nil, ErrONTNotFound
 	}
 
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
 		return nil, fmt.Errorf("genieacs diagnostics: %w", err)
 	}
@@ -486,30 +560,7 @@ func (s *GenieACSService) GetDeviceDiagnostics(ctx context.Context, tenantID, on
 		ProductClass: device.ProductClass,
 	}
 
-	if sw, ok := device.Parameters["InternetGatewayDevice.DeviceInfo.SoftwareVersion"]; ok {
-		if val, ok := sw.Value.(string); ok {
-			info.SoftwareVersion = val
-		}
-	}
-	if ut, ok := device.Parameters["InternetGatewayDevice.DeviceInfo.UpTime"]; ok {
-		switch v := ut.Value.(type) {
-		case float64:
-			val := int64(v)
-			info.Uptime = &val
-		case int64:
-			info.Uptime = &v
-		}
-	}
-	if rx, ok := device.Parameters["InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPONInterfaceConfig.RXPower"]; ok {
-		if val, ok := rx.Value.(float64); ok {
-			info.RxPower = &val
-		}
-	}
-	if tx, ok := device.Parameters["InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPONInterfaceConfig.TXPower"]; ok {
-		if val, ok := tx.Value.(float64); ok {
-			info.TxPower = &val
-		}
-	}
+	populateDeviceMetrics(device, info)
 
 	return info, nil
 }
@@ -518,11 +569,11 @@ func (s *GenieACSService) GetDeviceDiagnostics(ctx context.Context, tenantID, on
 
 // validateSerialOwnership verifies the serial number belongs to the given tenant.
 func (s *GenieACSService) getOwnedONTBySerial(ctx context.Context, tenantID, serial string) (*model.ONT, error) {
-	ont, err := s.ontRepo.FindBySerialNumber(ctx, tenantID, serial)
+	ont, err := s.ontRepo.FindBySerialNumberGlobal(ctx, serial)
 	if err != nil {
 		return nil, err
 	}
-	if ont == nil {
+	if ont == nil || ont.TenantID != tenantID {
 		return nil, ErrONTNotFound
 	}
 	return ont, nil
@@ -530,10 +581,11 @@ func (s *GenieACSService) getOwnedONTBySerial(ctx context.Context, tenantID, ser
 
 // GetDeviceBySerial retrieves a device from GenieACS by serial number.
 func (s *GenieACSService) GetDeviceBySerial(ctx context.Context, tenantID, serial string) (*genieacs.Device, error) {
-	if _, err := s.getOwnedONTBySerial(ctx, tenantID, serial); err != nil {
+	ont, err := s.getOwnedONTBySerial(ctx, tenantID, serial)
+	if err != nil {
 		return nil, err
 	}
-	device, err := s.client.FindDeviceBySerialNumber(ctx, serial)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
 		return nil, err
 	}
@@ -549,7 +601,7 @@ func (s *GenieACSService) GetDeviceStatus(ctx context.Context, tenantID, serial 
 	if err != nil {
 		return nil, err
 	}
-	device, err := s.client.FindDeviceBySerialNumber(ctx, serial)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +616,7 @@ func (s *GenieACSService) GetDeviceStatus(ctx context.Context, tenantID, serial 
 	defer refreshCancel()
 
 	// Kirim refresh dengan path spesifik — lebih cepat, ONT tidak timeout
-	dataRealtime := s.client.RefreshSpecificParams(refreshCtx, device.ID, []string{
+	refreshPaths := []string{
 		"InternetGatewayDevice.DeviceInfo.SoftwareVersion",
 		"InternetGatewayDevice.DeviceInfo.UpTime",
 		"InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID",
@@ -583,20 +635,28 @@ func (s *GenieACSService) GetDeviceStatus(ctx context.Context, tenantID, serial 
 		"InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username",
 		"InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPONInterfaceConfig.RXPower",
 		"InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPONInterfaceConfig.TXPower",
-	}, 15000)
-
-	// Jangan menambah queued task kedua ketika connection request pertama saja
-	// sudah gagal. Saat ONT benar-benar merespons, refresh object host lalu
-	// minta leaf value eksplisit agar firmware yang mendukung bisa mengisi detail host.
-	if dataRealtime {
-		hostsTask, _ := s.client.RefreshObject(refreshCtx, device.ID, "InternetGatewayDevice.LANDevice.1.Hosts.Host.")
-		if hostsTask != nil && hostsTask.Completed {
-			paths := buildHostRefreshPaths(getConnectedHostCount(device))
-			paths = append(paths, buildAssociatedHostRefreshPaths()...)
-			if len(paths) > 0 {
-				s.client.RefreshSpecificParams(refreshCtx, device.ID, paths, 15000)
-			}
+	}
+	for _, base := range pppBases(device) {
+		refreshPaths = append(refreshPaths, base+".ExternalIPAddress", base+".Username")
+	}
+	knownPaths := make([]string, 0, len(refreshPaths))
+	for _, path := range refreshPaths {
+		if device.HasNestedParam(path) {
+			knownPaths = append(knownPaths, path)
 		}
+	}
+	dataRealtime := false
+	if len(knownPaths) > 0 {
+		dataRealtime = s.refreshONTParams(refreshCtx, tenantID, ont, device.ID, knownPaths, 5000)
+	}
+
+	// Refresh the supported host object itself; speculative instance numbers
+	// can fault on sparse tables or firmware with fewer associated clients.
+	const hostsObject = "InternetGatewayDevice.LANDevice.1.Hosts.Host"
+	if dataRealtime && device.HasNestedParam(hostsObject) {
+		_, _ = s.submitONTTask(refreshCtx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+			return s.client.RefreshObject(commandCtx, device.ID, hostsObject)
+		})
 	}
 
 	// Baca ulang device dari GenieACS dengan context baru
@@ -604,7 +664,18 @@ func (s *GenieACSService) GetDeviceStatus(ctx context.Context, tenantID, serial 
 	defer readCancel()
 	if refreshed, err2 := s.client.FindDeviceBySerialNumber(readCtx, serial); err2 == nil && refreshed != nil {
 		device = refreshed
+	} else {
+		dataRealtime = false
 	}
+
+	currentOwner, ownerErr := s.ontRepo.FindByID(ctx, tenantID, ont.ID)
+	if ownerErr != nil {
+		return nil, ownerErr
+	}
+	if currentOwner == nil || currentOwner.SerialNumber != serial || !sameCustomer(currentOwner.CustomerID, ont.CustomerID) || !acsCustomerOwns(ctx, currentOwner) {
+		return nil, ErrONTNotFound
+	}
+	ont = currentOwner
 
 	info := &DeviceInfo{
 		DeviceID:               device.ID,
@@ -656,47 +727,9 @@ func (s *GenieACSService) GetDeviceStatus(ctx context.Context, tenantID, serial 
 	// Deteksi mode security yang didukung ONT berdasarkan parameter yang ada
 	info.WiFiSecurityModes = detectWiFiSecurityModes(device, wlanBase)
 
-	// WAN IP + PPPoE username — coba semua kombinasi index
-	for wanIdx := 1; wanIdx <= 4; wanIdx++ {
-		for connIdx := 1; connIdx <= 4; connIdx++ {
-			base := fmt.Sprintf("InternetGatewayDevice.WANDevice.%d.WANConnectionDevice.%d.WANPPPConnection.1", wanIdx, connIdx)
-			if ip := device.GetNestedValue(base + ".ExternalIPAddress"); ip != nil {
-				if val, ok := ip.(string); ok && val != "" {
-					info.WANIP = val
-				}
-			}
-			if user := device.GetNestedValue(base + ".Username"); user != nil {
-				if val, ok := user.(string); ok && val != "" {
-					info.PPPoEUsername = val
-				}
-			}
-			if info.WANIP != "" {
-				goto doneWAN
-			}
-		}
-	}
-doneWAN:
-
-	// RX/TX optical power — coba semua index
-	for wanIdx := 1; wanIdx <= 4; wanIdx++ {
-		for connIdx := 1; connIdx <= 4; connIdx++ {
-			base := fmt.Sprintf("InternetGatewayDevice.WANDevice.%d.WANConnectionDevice.%d.WANPONInterfaceConfig", wanIdx, connIdx)
-			if rx := device.GetNestedValue(base + ".RXPower"); rx != nil {
-				if val, ok := rx.(float64); ok {
-					info.RxPower = &val
-				}
-			}
-			if tx := device.GetNestedValue(base + ".TXPower"); tx != nil {
-				if val, ok := tx.(float64); ok {
-					info.TxPower = &val
-				}
-			}
-			if info.RxPower != nil {
-				goto donePower
-			}
-		}
-	}
-donePower:
+	info.PPPoEUsername = findPPPoEUsername(device)
+	info.WANIP = findExternalIP(device)
+	populateDeviceMetrics(device, info)
 
 	// Connected hosts — coba tabel Hosts.Host dulu, lalu merge dengan
 	// AssociatedDevice (WiFi clients) jika tersedia.
@@ -731,6 +764,13 @@ donePower:
 		info.ConnectedHostsComplete = len(info.ConnectedHosts) == info.ConnectedHostCount
 	}
 
+	current, err := s.ontRepo.FindByID(ctx, tenantID, ont.ID)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || current.SerialNumber != serial || !acsCustomerOwns(ctx, current) || !sameCustomer(current.CustomerID, ont.CustomerID) {
+		return nil, ErrONTNotFound
+	}
 	return info, nil
 }
 
@@ -743,11 +783,6 @@ func detectWiFiSecurityModes(device *genieacs.Device, wlanBase string) []string 
 	// None / Open — selalu ada jika BeaconType bisa di-set
 	if device.HasNestedParam(wlanBase + "BasicEncryptionModes") {
 		modes = append(modes, "None")
-	}
-
-	// WEP — cek keberadaan WEPEncryptionLevel atau WEPKey
-	if device.HasNestedParam(wlanBase+"WEPEncryptionLevel") || device.HasNestedParam(wlanBase+"WEPKey") {
-		modes = append(modes, "WEP")
 	}
 
 	// WPA — cek keberadaan WPAEncryptionModes
@@ -886,38 +921,6 @@ func getConnectedHostCount(device *genieacs.Device) int {
 	return 0
 }
 
-func buildHostRefreshPaths(hostCount int) []string {
-	if hostCount <= 0 {
-		return nil
-	}
-	if hostCount > 16 {
-		hostCount = 16
-	}
-	paths := make([]string, 0, hostCount*5)
-	props := []string{"IPAddress", "MACAddress", "HostName", "Active", "InterfaceType"}
-	for i := 1; i <= hostCount; i++ {
-		base := fmt.Sprintf("InternetGatewayDevice.LANDevice.1.Hosts.Host.%d", i)
-		for _, prop := range props {
-			paths = append(paths, base+"."+prop)
-		}
-	}
-	return paths
-}
-
-func buildAssociatedHostRefreshPaths() []string {
-	paths := make([]string, 0, 2*16*3)
-	props := []string{"AssociatedDeviceIPAddress", "AssociatedDeviceMACAddress", "AssociatedDeviceAuthenticationState"}
-	for wlanIdx := 1; wlanIdx <= 2; wlanIdx++ {
-		for assocIdx := 1; assocIdx <= 16; assocIdx++ {
-			base := fmt.Sprintf("InternetGatewayDevice.LANDevice.1.WLANConfiguration.%d.AssociatedDevice.%d", wlanIdx, assocIdx)
-			for _, prop := range props {
-				paths = append(paths, base+"."+prop)
-			}
-		}
-	}
-	return paths
-}
-
 func genieStrVal(v interface{}) string {
 	if v == nil {
 		return ""
@@ -934,15 +937,17 @@ func (s *GenieACSService) RebootBySerial(ctx context.Context, tenantID, serial s
 	if err != nil {
 		return err
 	}
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
 		return err
 	}
 	if device == nil {
 		return ErrGenieACSDeviceNotFound
 	}
-	_, err = s.client.Reboot(ctx, device.ID)
-	return err
+	task, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+		return s.client.Reboot(commandCtx, device.ID)
+	})
+	return taskCompleted(task, err)
 }
 
 // SetWiFiBySerial sets WiFi SSID and password by serial number.
@@ -951,15 +956,21 @@ func (s *GenieACSService) SetWiFiBySerial(ctx context.Context, tenantID, serial,
 	if err != nil {
 		return err
 	}
-	device, err := s.client.FindDeviceBySerialNumber(ctx, ont.SerialNumber)
+	device, err := s.ownedDevice(ctx, tenantID, ont)
 	if err != nil {
 		return err
 	}
 	if device == nil {
 		return ErrGenieACSDeviceNotFound
 	}
+	security, err = currentWiFiSecurity(device, security)
+	if err != nil {
+		return err
+	}
 	params := buildWiFiParams(ssid, password, security)
-	_, err = s.client.SetParameterValues(ctx, device.ID, params)
+	task, err := s.submitONTTask(ctx, tenantID, ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+		return s.client.SetParameterValues(commandCtx, device.ID, params)
+	})
 	if err != nil {
 		return err
 	}
@@ -968,7 +979,7 @@ func (s *GenieACSService) SetWiFiBySerial(ctx context.Context, tenantID, serial,
 			return fmt.Errorf("genieacs wifi cache: %w", err)
 		}
 	}
-	return nil
+	return taskCompleted(task, nil)
 }
 
 func updateLastKnownWiFiFromSetRequest(ont *model.ONT, ssid, password, security string) bool {
@@ -1179,62 +1190,123 @@ type DiscoveryResult struct {
 // Multi-tenant safety: serial number dicek secara GLOBAL (lintas semua tenant) sehingga
 // device yang sama tidak pernah masuk dua kali, terlepas tenant mana yang memicu scan.
 func (s *GenieACSService) DiscoverONTs(ctx context.Context, tenantID string) (*DiscoveryResult, error) {
-	// Load semua serial number dari SEMUA tenant (O(1) lookup, mencegah duplikat lintas tenant)
-	knownSerials, err := s.ontRepo.FindAllSerialNumbersGlobal(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("discover: load known serials: %w", err)
+	if tenantID == "" {
+		return nil, ErrACSOwnership
 	}
+	return s.discoverONTs(ctx, tenantID, false)
+}
 
-	// Ambil semua perangkat dari GenieACS
+// DiscoverONTsGlobal is reserved for the system worker. Unknown devices are
+// registered only after their tag or current PPPoE identity establishes a tenant.
+func (s *GenieACSService) DiscoverONTsGlobal(ctx context.Context) (*DiscoveryResult, error) {
+	return s.discoverONTs(ctx, "", true)
+}
+func (s *GenieACSService) discoverONTs(ctx context.Context, tenantID string, system bool) (*DiscoveryResult, error) {
+	known, err := s.ontRepo.FindAllSerialNumbersGlobal(ctx)
+	if err != nil {
+		return nil, err
+	}
 	devices, err := s.client.ListDevices(ctx, "")
 	if err != nil {
-		return nil, fmt.Errorf("discover: list genieacs devices: %w", err)
+		return nil, err
 	}
-
-	result := &DiscoveryResult{TotalInGenieACS: len(devices)}
-
+	result := &DiscoveryResult{}
 	for _, dev := range devices {
-		if dev.SerialNumber == "" {
+		if dev.SerialNumber == "" || isGenieACSInternalDevice(dev) {
 			continue
 		}
-
-		// Skip device internal GenieACS (DISCOVERYSERVICE, probe, dll)
-		if isGenieACSInternalDevice(dev) {
+		if known[dev.SerialNumber] {
+			if system {
+				result.TotalInGenieACS++
+				result.AlreadyKnown++
+			} else {
+				ont, e := s.ontRepo.FindBySerialNumber(ctx, tenantID, dev.SerialNumber)
+				if e != nil {
+					return nil, e
+				}
+				if ont != nil {
+					result.TotalInGenieACS++
+					result.AlreadyKnown++
+				}
+			}
 			continue
 		}
-
-		// Skip jika serial sudah ada di DB manapun (global check mencegah duplikat)
-		if knownSerials[dev.SerialNumber] {
-			result.AlreadyKnown++
+		owner := ""
+		conflictingTags := false
+		for _, tag := range dev.Tags {
+			if strings.HasPrefix(tag, "tenant:") {
+				value := strings.TrimPrefix(tag, "tenant:")
+				if value == "" {
+					continue
+				}
+				if owner != "" && owner != value {
+					conflictingTags = true
+				}
+				owner = value
+			}
+		}
+		if conflictingTags {
 			continue
 		}
-
-		// Buat ONT baru dengan status "discovered" — belum ada pelanggan
-		ont := &model.ONT{
-			TenantID:     tenantID,
-			SerialNumber: dev.SerialNumber,
-			Status:       "discovered",
+		if recentlyInformed(&dev, 30*time.Minute) {
+			var customer *model.Customer
+			if username := findPPPoEUsername(&dev); username != "" {
+				c, e := s.customerRepo.FindByPPPoEUsernameGlobal(ctx, username)
+				if e != nil && !errors.Is(e, pgx.ErrNoRows) {
+					return nil, e
+				}
+				customer = c
+			}
+			// Fallback: match via active RADIUS session ExternalIPAddress when PPPoE username is not yet cached.
+			if customer == nil {
+				if externalIP := findExternalIP(&dev); externalIP != "" {
+					c, e := s.customerRepo.FindByActiveSessionIP(ctx, externalIP)
+					if e != nil && !errors.Is(e, pgx.ErrNoRows) {
+						return nil, e
+					}
+					customer = c
+				}
+			}
+			if customer != nil {
+				if owner != "" && owner != customer.TenantID {
+					continue
+				}
+				owner = customer.TenantID
+			}
 		}
+		if owner == "" {
+			if system && recentlyInformed(&dev, 30*time.Minute) {
+				// No DB owner exists yet. Queue a read only; never wake an unclaimed CPE.
+				_, _ = s.client.CreateTask(ctx, dev.ID, genieacs.Task{Name: "refreshObject", ObjectName: "InternetGatewayDevice.WANDevice"}, 0)
+			}
+			continue
+		}
+		if !system && owner != tenantID {
+			continue
+		}
+		result.TotalInGenieACS++
+		ont := &model.ONT{TenantID: owner, SerialNumber: dev.SerialNumber, Status: "discovered", ACSOwnershipVerified: true}
 		if dev.Manufacturer != "" {
 			ont.Vendor = &dev.Manufacturer
 		}
 		if dev.ProductClass != "" {
 			ont.Model = &dev.ProductClass
 		}
-		if dev.LastInform != "" {
-			if t, err := time.Parse(time.RFC3339Nano, dev.LastInform); err == nil {
-				ont.LastOnlineAt = &t
-			}
+		if t, e := time.Parse(time.RFC3339Nano, dev.LastInform); e == nil {
+			ont.LastOnlineAt = &t
+		}
+		if mac := findDeviceMAC(&dev); mac != "" {
+			ont.MACAddress = &mac
 		}
 		if err := s.ontRepo.Create(ctx, ont); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", dev.SerialNumber, err))
 			continue
 		}
-
+		// Ensure GenieACS device carries tenant tag so per-tenant sync never misses it.
+		s.ensureTenantTag(ctx, &dev, owner)
 		result.NewDiscovered++
-		knownSerials[dev.SerialNumber] = true // hindari duplikat dalam satu run
+		known[dev.SerialNumber] = true
 	}
-
 	return result, nil
 }
 
@@ -1266,53 +1338,65 @@ type AutoMatchResult struct {
 // findPPPoEUsername mencari PPPoE username di dalam data TR-069 perangkat.
 // Index WANDevice (1–4) dan WANConnectionDevice (1–4) dicoba semua kombinasi
 // karena nilainya bervariasi antar-perangkat/konfigurasi ISP.
-func findPPPoEUsername(device *genieacs.Device) string {
-	// Instance WANPPPConnection bisa .1, .2, ... — ZTE F460 misalnya memakai .2.
-	// Karena itu instance PPP juga harus di-loop, bukan di-hardcode .1.
-	for wanIdx := 1; wanIdx <= 4; wanIdx++ {
-		for connIdx := 1; connIdx <= 4; connIdx++ {
-			for pppIdx := 1; pppIdx <= 4; pppIdx++ {
-				path := fmt.Sprintf(
-					"InternetGatewayDevice.WANDevice.%d.WANConnectionDevice.%d.WANPPPConnection.%d.Username",
-					wanIdx, connIdx, pppIdx,
-				)
-				val := device.GetNestedValue(path)
-				if val == nil {
-					continue
-				}
-				if s, ok := val.(string); ok && s != "" {
-					return s
-				}
-			}
+func (s *GenieACSService) ensureTenantTag(ctx context.Context, device *genieacs.Device, tenantID string) {
+	if device == nil || device.ID == "" || tenantID == "" {
+		return
+	}
+	tag := "tenant:" + tenantID
+	for _, existing := range device.Tags {
+		if existing == tag {
+			return
+		}
+		if strings.HasPrefix(existing, "tenant:") && existing != tag {
+			return // never override foreign tenant tag
 		}
 	}
-	return ""
+	_ = s.client.AddTag(ctx, device.ID, tag)
+}
+
+func findDeviceMAC(device *genieacs.Device) string {
+	if device == nil {
+		return ""
+	}
+	for _, base := range append(pppBases(device), connectionBases(device, "WANIPConnection")...) {
+		if mac := strings.TrimSpace(genieStrVal(device.GetNestedValue(base + ".MACAddress"))); mac != "" {
+			return mac
+		}
+	}
+	return strings.TrimSpace(genieStrVal(device.GetNestedValue("InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.MACAddress")))
+}
+
+func findPPPoEUsername(device *genieacs.Device) string {
+	username := ""
+	for _, base := range pppBases(device) {
+		value := genieStrVal(device.GetNestedValue(base + ".Username"))
+		if value == "" {
+			continue
+		}
+		if username != "" && username != value {
+			return ""
+		}
+		username = value
+	}
+	return username
 }
 
 // findExternalIP membaca ExternalIPAddress dari data TR-069 perangkat.
 // Digunakan sebagai fallback pencocokan ONT ke pelanggan via RADIUS session aktif.
 func findExternalIP(device *genieacs.Device) string {
-	for wanIdx := 1; wanIdx <= 4; wanIdx++ {
-		for connIdx := 1; connIdx <= 4; connIdx++ {
-			for _, connType := range []string{"WANPPPConnection", "WANIPConnection"} {
-				// Instance koneksi bisa .1, .2, ... (F460 pakai .2) — loop, jangan hardcode.
-				for cIdx := 1; cIdx <= 4; cIdx++ {
-					path := fmt.Sprintf(
-						"InternetGatewayDevice.WANDevice.%d.WANConnectionDevice.%d.%s.%d.ExternalIPAddress",
-						wanIdx, connIdx, connType, cIdx,
-					)
-					val := device.GetNestedValue(path)
-					if val == nil {
-						continue
-					}
-					if ip, ok := val.(string); ok && ip != "" && ip != "0.0.0.0" {
-						return ip
-					}
-				}
-			}
+	var result string
+	bases := append(pppBases(device), connectionBases(device, "WANIPConnection")...)
+	for _, base := range bases {
+		ip := genieStrVal(device.GetNestedValue(base + ".ExternalIPAddress"))
+		if ip == "" || ip == "0.0.0.0" {
+			continue
 		}
+		if result != "" && result != ip {
+			return ""
+		}
+		result = ip
 	}
-	return ""
+	return result
 }
 
 // AutoMatchONTs mencoba menghubungkan ONT yang belum ter-assign ke pelanggan
@@ -1320,11 +1404,17 @@ func findExternalIP(device *genieacs.Device) string {
 // lalu mencocokkan dengan field pppoe_username di tabel customers (lintas semua tenant).
 //
 // Dipanggil setelah DiscoverONTs atau secara periodik oleh worker (sekali — bukan per-tenant).
-// Parameter tenantID diabaikan; search dilakukan secara global sehingga ONT yang terdaftar
-// di tenant mana pun bisa dicocokkan dengan pelanggan di tenant mana pun.
-func (s *GenieACSService) AutoMatchONTs(ctx context.Context, _ string) (*AutoMatchResult, error) {
+// Empty tenantID is reserved for the trusted background worker. Staff requests
+// only inspect unlinked devices and customers belonging to their tenant.
+func (s *GenieACSService) AutoMatchONTs(ctx context.Context, tenantID string) (*AutoMatchResult, error) {
 	// Ambil semua ONT yang belum ada customer_id (lintas semua tenant)
-	unlinked, err := s.ontRepo.FindUnlinkedGlobal(ctx)
+	var unlinked []model.ONT
+	var err error
+	if tenantID == "" {
+		unlinked, err = s.ontRepo.FindUnlinkedGlobal(ctx)
+	} else {
+		unlinked, err = s.ontRepo.FindUnlinked(ctx, tenantID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("auto-match: find unlinked: %w", err)
 	}
@@ -1342,6 +1432,10 @@ func (s *GenieACSService) AutoMatchONTs(ctx context.Context, _ string) (*AutoMat
 			continue
 		}
 
+		if !recentlyInformed(device, 30*time.Minute) {
+			result.Unmatched++
+			continue
+		}
 		// Baca PPPoE username dari parameter TR-069 perangkat.
 		// Index WANDevice dan WANConnectionDevice bisa bervariasi (1, 2, 3...) tergantung
 		// konfigurasi ONT — coba semua kombinasi hingga menemukan username yang valid.
@@ -1350,21 +1444,10 @@ func (s *GenieACSService) AutoMatchONTs(ctx context.Context, _ string) (*AutoMat
 		// Jika Username belum ter-cache di GenieACS, kirim task refresh (non-blocking).
 		// Pada run AutoMatch berikutnya (~5 menit) parameter sudah tersedia.
 		if pppoeUsername == "" {
-			// Refresh Username di semua instance WANPPPConnection (.1 dan .2) — F460
-			// menaruh koneksi aktif di .2, jadi hanya me-refresh .1 tak pernah mengisi
-			// username perangkat ZTE.
-			refreshPaths := make([]string, 0, 16)
-			for wanIdx := 1; wanIdx <= 2; wanIdx++ {
-				for connIdx := 1; connIdx <= 2; connIdx++ {
-					for pppIdx := 1; pppIdx <= 2; pppIdx++ {
-						refreshPaths = append(refreshPaths,
-							fmt.Sprintf("InternetGatewayDevice.WANDevice.%d.WANConnectionDevice.%d.WANPPPConnection.%d.Username", wanIdx, connIdx, pppIdx),
-						)
-					}
-				}
-			}
-			// timeout=0: task di-queue, tidak menunggu respon ONT
-			_, _ = s.client.RefreshObjects(ctx, device.ID, refreshPaths, 0)
+			// One queued discovery refresh learns actual WAN instance numbers on Inform.
+			_, _ = s.submitONTTask(ctx, ont.TenantID, &ont, func(commandCtx context.Context) (*genieacs.Task, error) {
+				return s.client.CreateTask(commandCtx, device.ID, genieacs.Task{Name: "refreshObject", ObjectName: "InternetGatewayDevice.WANDevice"}, 0)
+			})
 		}
 
 		var customer *model.Customer
@@ -1384,11 +1467,21 @@ func (s *GenieACSService) AutoMatchONTs(ctx context.Context, _ string) (*AutoMat
 			}
 		}
 
-		if customer == nil {
+		if customer == nil || (tenantID != "" && customer.TenantID != tenantID) {
 			result.Unmatched++
 			continue
 		}
 
+		taggedElsewhere := false
+		for _, tag := range device.Tags {
+			if strings.HasPrefix(tag, "tenant:") && tag != "tenant:"+customer.TenantID {
+				taggedElsewhere = true
+			}
+		}
+		if taggedElsewhere {
+			result.Unmatched++
+			continue
+		}
 		// Pelanggan yang sudah punya ONT lain = skenario GANTI PERANGKAT.
 		// Rebind otomatis HANYA bila ONT baru masih hidup di ACS dan ONT lama
 		// sudah tidak inform (atau hilang dari ACS) — mencegah dua ONT hidup
@@ -1404,21 +1497,18 @@ func (s *GenieACSService) AutoMatchONTs(ctx context.Context, _ string) (*AutoMat
 				result.Unmatched++
 				continue
 			}
-			if err := s.ontRepo.UnlinkFromCustomer(ctx, existing.ID); err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("%s: unlink old ONT %s failed: %v", ont.SerialNumber, existing.SerialNumber, err))
+			if err := s.ontRepo.ReplaceForCustomer(ctx, existing.ID, ont.ID, customer.ID, customer.TenantID); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("%s: replace failed: %v", ont.SerialNumber, err))
 				result.Unmatched++
 				continue
 			}
-			log.Printf("[GenieACS] auto-replace: ONT %s menggantikan %s (offline) untuk pelanggan %s",
-				ont.SerialNumber, existing.SerialNumber, customer.Name)
-		}
-
-		// Link ONT ke pelanggan; tenant_id disesuaikan dengan tenant pelanggan
-		if err := s.ontRepo.LinkToCustomer(ctx, ont.ID, customer.ID, customer.TenantID); err != nil {
+		} else if err := s.ontRepo.LinkToCustomer(ctx, ont.ID, customer.ID, customer.TenantID); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: link failed: %v", ont.SerialNumber, err))
+			result.Unmatched++
 			continue
 		}
 
+		s.ensureTenantTag(ctx, device, customer.TenantID)
 		result.Matched++
 	}
 

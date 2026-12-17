@@ -373,25 +373,45 @@ func (s *Server) handleCustomerAuth(w radius.ResponseWriter, r *radius.Request, 
 	// Assign Framed-IP-Address from customer IP or IPAM pool
 	framedIP := customer.IPAddress
 	if framedIP == "" && customer.RouterID != nil {
-		pool, _ := s.ipamRepo.FindPoolByRouterID(r.Context(), *customer.RouterID)
-		if pool != nil {
-			// Check if customer already has an IP in this exact pool — reuse it and
-			// clean up any stale IPs from other pools in one shot.
-			existing, _ := s.ipamRepo.FindByCustomerAndPool(r.Context(), customer.ID, pool.ID)
-			if existing != nil {
-				// Reuse existing IP. Clean up any stale IPs in other pools.
-				_ = s.ipamRepo.ReleaseAllByCustomerIDExcept(r.Context(), customer.ID, existing.ID)
-				framedIP = existing.Address
-				log.Printf("RADIUS IPAM: reusing assigned IP %s for user=%s", framedIP, username)
-			} else {
-				// No valid IPAM assignment for this pool — allocate new IP atomically.
-				// ReleaseAndAssign releases ALL previous IPs (across all pools) then assigns fresh.
-				addr, _ := s.ipamRepo.ReleaseAndAssign(r.Context(), pool.TenantID, pool.ID, customer.ID)
-				if addr != nil {
-					framedIP = addr.Address
-					log.Printf("RADIUS IPAM: auto-assigned %s to user=%s from pool=%s", framedIP, username, pool.Name)
-				}
+		// A router can have several pools. Keep the customer's current pool on
+		// reconnect instead of arbitrarily moving its reservation to the first one.
+		existing, err := s.ipamRepo.FindByCustomerID(r.Context(), customer.ID)
+		if err != nil {
+			log.Printf("RADIUS AUTH REJECT: user=%s IPAM reservation lookup: %v", username, err)
+			_ = w.Write(r.Response(radius.CodeAccessReject))
+			return
+		}
+		var pool *model.IPPool
+		if existing != nil {
+			currentPool, err := s.ipamRepo.GetPool(r.Context(), customer.TenantID, existing.PoolID)
+			if err != nil {
+				log.Printf("RADIUS AUTH REJECT: user=%s IPAM current pool lookup: %v", username, err)
+				_ = w.Write(r.Response(radius.CodeAccessReject))
+				return
 			}
+			if currentPool != nil && currentPool.RouterID != nil && *currentPool.RouterID == *customer.RouterID {
+				pool = currentPool
+			}
+		}
+		if pool == nil {
+			pool, err = s.ipamRepo.FindPoolByRouterID(r.Context(), *customer.RouterID)
+			if err != nil {
+				log.Printf("RADIUS AUTH REJECT: user=%s IPAM pool lookup: %v", username, err)
+				_ = w.Write(r.Response(radius.CodeAccessReject))
+				return
+			}
+		}
+		if pool != nil {
+			// Re-check and reserve inside one transaction. An IPAM error or full
+			// pool must not fall through to NAS allocation from an overlapping pool.
+			addr, err := s.ipamRepo.ReleaseAndAssign(r.Context(), pool.TenantID, pool.ID, customer.ID)
+			if err != nil || addr == nil || net.ParseIP(addr.Address).To4() == nil {
+				log.Printf("RADIUS AUTH REJECT: user=%s IPAM pool=%s unavailable: %v", username, pool.Name, err)
+				_ = w.Write(r.Response(radius.CodeAccessReject))
+				return
+			}
+			framedIP = addr.Address
+			log.Printf("RADIUS IPAM: reserved %s for user=%s from pool=%s", framedIP, username, pool.Name)
 		}
 	}
 	if framedIP != "" {
@@ -702,22 +722,23 @@ func DisconnectUser(nasAddr string, coaPort int, secret, username, sessionID str
 	buf := make([]byte, 4096)
 	n, err := conn.Read(buf)
 	if err != nil {
-		// Timeout or read error — log but don't fail (NAS may not respond)
-		log.Printf("RADIUS CoA DISCONNECT sent (no response): user=%s session=%s nas=%s err=%v", username, sessionID, addr, err)
-		return nil
+		return fmt.Errorf("read Disconnect-Response from %s: %w", addr, err)
 	}
 
 	resp, err := radius.Parse(buf[:n], []byte(secret))
 	if err != nil {
-		log.Printf("RADIUS CoA DISCONNECT sent (invalid response): user=%s session=%s nas=%s", username, sessionID, addr)
-		return nil
+		return fmt.Errorf("parse Disconnect-Response from %s: %w", addr, err)
+	}
+	if resp.Identifier != packet.Identifier {
+		return fmt.Errorf("Disconnect-Response from %s has mismatched identifier", addr)
+	}
+	if !radius.IsAuthenticResponse(buf[:n], encoded, []byte(secret)) {
+		return fmt.Errorf("Disconnect-Response from %s has invalid authenticator", addr)
+	}
+	if resp.Code != radius.CodeDisconnectACK {
+		return fmt.Errorf("Disconnect-Request rejected by %s: response code=%d", addr, resp.Code)
 	}
 
-	if resp.Code == radius.CodeDisconnectACK {
-		log.Printf("RADIUS CoA DISCONNECT-ACK: user=%s session=%s nas=%s", username, sessionID, addr)
-	} else {
-		log.Printf("RADIUS CoA DISCONNECT-NAK: user=%s session=%s nas=%s code=%d", username, sessionID, addr, resp.Code)
-	}
-
+	log.Printf("RADIUS CoA DISCONNECT-ACK: user=%s session=%s nas=%s", username, sessionID, addr)
 	return nil
 }

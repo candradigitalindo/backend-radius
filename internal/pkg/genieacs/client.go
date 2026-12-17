@@ -3,22 +3,38 @@ package genieacs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/candrasyahputra/radius-server/internal/config"
 )
 
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
-	username   string
-	password   string
+	baseURL       string
+	httpClient    *http.Client
+	username      string
+	password      string
+	taskLocksOnce sync.Once
+	taskLocks     [64]chan struct{}
 }
+
+// ErrPendingTasks prevents a new command from waking or replaying an older
+// command. Pending tasks must complete during an Inform or be reviewed first.
+var ErrPendingTasks = errors.New("genieacs: perangkat masih memiliki tugas tertunda")
+
+// ErrUnsafePendingTasks is an explicit name for the same safety gate.
+var ErrUnsafePendingTasks = ErrPendingTasks
+
+// A serial number alone cannot authorize commands when several ACS identities
+// (for example different manufacturers or product classes) share that serial.
+var ErrAmbiguousDeviceSerial = errors.New("genieacs: serial number cocok dengan beberapa perangkat")
 
 func NewClient(cfg config.GenieACSConfig) *Client {
 	return &Client{
@@ -186,8 +202,9 @@ type Task struct {
 	Status          string      `json:"status,omitempty"`
 	Parametervalues []TaskParam `json:"parameterValues,omitempty"`
 	ParameterNames  []string    `json:"parameterNames,omitempty"`
+	ObjectName      string      `json:"objectName"`
 	// Completed is true when GenieACS executed the task on the ONT (HTTP 200).
-	// False means the task is queued (HTTP 202) — ONT didn't respond in time.
+	// False means the task is queued or an existing pending task was reused.
 	Completed bool `json:"-"`
 }
 
@@ -263,25 +280,34 @@ func (c *Client) ListDevices(ctx context.Context, query string) ([]Device, error
 }
 
 func (c *Client) GetDevice(ctx context.Context, deviceID string) (*Device, error) {
-	query := fmt.Sprintf(`{"_id":"%s"}`, deviceID)
-	devices, err := c.ListDevices(ctx, query)
+	query, _ := json.Marshal(map[string]string{"_id": deviceID})
+	devices, err := c.ListDevices(ctx, string(query))
 	if err != nil {
 		return nil, err
 	}
 	if len(devices) == 0 {
 		return nil, nil
+	}
+	if len(devices) != 1 || devices[0].ID != deviceID {
+		return nil, errors.New("genieacs: device lookup returned a different device identity")
 	}
 	return &devices[0], nil
 }
 
 func (c *Client) FindDeviceBySerialNumber(ctx context.Context, serialNumber string) (*Device, error) {
-	query := fmt.Sprintf(`{"_deviceId._SerialNumber":"%s"}`, serialNumber)
-	devices, err := c.ListDevices(ctx, query)
+	query, _ := json.Marshal(map[string]string{"_deviceId._SerialNumber": serialNumber})
+	devices, err := c.ListDevices(ctx, string(query))
 	if err != nil {
 		return nil, err
 	}
 	if len(devices) == 0 {
 		return nil, nil
+	}
+	if len(devices) > 1 {
+		return nil, ErrAmbiguousDeviceSerial
+	}
+	if devices[0].SerialNumber != serialNumber {
+		return nil, errors.New("genieacs: serial lookup returned a different serial number")
 	}
 	return &devices[0], nil
 }
@@ -300,11 +326,36 @@ func (c *Client) DeleteDevice(ctx context.Context, deviceID string) error {
 }
 
 func (c *Client) CreateTask(ctx context.Context, deviceID string, task Task, timeoutMs int) (*Task, error) {
+	unlock, err := c.lockDeviceTasks(ctx, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	// A connection request runs the device's entire queue, including old writes.
+	// Check one projected task rather than downloading an unbounded legacy queue.
+	pending, err := c.firstPendingTask(ctx, deviceID)
+	if err != nil {
+		return nil, fmt.Errorf("genieacs: check pending tasks: %w", err)
+	}
+	if pending != nil {
+		if task.Name == "getParameterValues" || task.Name == "refreshObject" {
+			pending.Completed = false
+			return pending, nil
+		}
+		return nil, ErrPendingTasks
+	}
+
 	body, err := json.Marshal(task)
 	if err != nil {
 		return nil, fmt.Errorf("genieacs: marshal task: %w", err)
 	}
 	path := fmt.Sprintf("/devices/%s/tasks?timeout=%d", url.PathEscape(deviceID), timeoutMs)
+	// Background reads use timeout=0 and deliberately wait for the next Inform.
+	// Only a request with an empty queue may ask the device to connect now.
+	if timeoutMs > 0 {
+		path += "&connection_request"
+	}
 	resp, err := c.doRequest(ctx, http.MethodPost, path, strings.NewReader(string(body)))
 	if err != nil {
 		return nil, err
@@ -318,9 +369,56 @@ func (c *Client) CreateTask(ctx context.Context, deviceID string, task Task, tim
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("genieacs: decode task response: %w", err)
 	}
-	// HTTP 200 = task completed (ONT responded). HTTP 202 = queued (ONT unreachable).
+	// HTTP 202 can also mean a task faulted; it never confirms execution.
 	result.Completed = resp.StatusCode == http.StatusOK
 	return &result, nil
+}
+
+// lockDeviceTasks bounds lock storage while serializing each device's preflight
+// and submission. The context also bounds time spent waiting for another request.
+func (c *Client) lockDeviceTasks(ctx context.Context, deviceID string) (func(), error) {
+	c.taskLocksOnce.Do(func() {
+		for i := range c.taskLocks {
+			c.taskLocks[i] = make(chan struct{}, 1)
+		}
+	})
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(deviceID))
+	lock := c.taskLocks[h.Sum64()%uint64(len(c.taskLocks))]
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Client) firstPendingTask(ctx context.Context, deviceID string) (*Task, error) {
+	query, _ := json.Marshal(map[string]string{"device": deviceID})
+	values := url.Values{
+		"query":      {string(query)},
+		"limit":      {"1"},
+		"projection": {"_id,name,device,parameterNames,objectName"},
+	}
+	resp, err := c.doRequest(ctx, http.MethodGet, "/tasks?"+values.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("list pending tasks returned %d", resp.StatusCode)
+	}
+	var tasks []Task
+	if err := json.NewDecoder(resp.Body).Decode(&tasks); err != nil {
+		return nil, fmt.Errorf("decode pending tasks: %w", err)
+	}
+	if tasks == nil {
+		return nil, errors.New("decode pending tasks: expected an array")
+	}
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	return &tasks[0], nil
 }
 
 func (c *Client) ListTasks(ctx context.Context, query string) ([]Task, error) {
@@ -345,8 +443,8 @@ func (c *Client) ListTasks(ctx context.Context, query string) ([]Task, error) {
 
 func (c *Client) RefreshObject(ctx context.Context, deviceID, objectPath string) (*Task, error) {
 	task := Task{
-		Name:           "getParameterValues",
-		ParameterNames: []string{objectPath},
+		Name:       "refreshObject",
+		ObjectName: strings.TrimRight(objectPath, "."),
 	}
 	return c.CreateTask(ctx, deviceID, task, 5000)
 }
@@ -354,9 +452,13 @@ func (c *Client) RefreshObject(ctx context.Context, deviceID, objectPath string)
 // RefreshObjects refreshes multiple parameter paths from the ONT in a single task.
 // timeoutMs is how long GenieACS waits for the ONT to respond.
 func (c *Client) RefreshObjects(ctx context.Context, deviceID string, objectPaths []string, timeoutMs int) (*Task, error) {
+	paths := make([]string, len(objectPaths))
+	for i, path := range objectPaths {
+		paths[i] = strings.TrimRight(path, ".")
+	}
 	task := Task{
 		Name:           "getParameterValues",
-		ParameterNames: objectPaths,
+		ParameterNames: paths,
 	}
 	return c.CreateTask(ctx, deviceID, task, timeoutMs)
 }
@@ -381,12 +483,12 @@ func (c *Client) SetParameterValues(ctx context.Context, deviceID string, params
 
 func (c *Client) Reboot(ctx context.Context, deviceID string) (*Task, error) {
 	task := Task{Name: "reboot"}
-	return c.CreateTask(ctx, deviceID, task, 0)
+	return c.CreateTask(ctx, deviceID, task, 5000)
 }
 
 func (c *Client) FactoryReset(ctx context.Context, deviceID string) (*Task, error) {
 	task := Task{Name: "factoryReset"}
-	return c.CreateTask(ctx, deviceID, task, 0)
+	return c.CreateTask(ctx, deviceID, task, 5000)
 }
 
 func (c *Client) GetParameterValue(ctx context.Context, deviceID, paramName string) (interface{}, error) {
@@ -404,7 +506,7 @@ func (c *Client) GetParameterValue(ctx context.Context, deviceID, paramName stri
 	if param, ok := device.Parameters[paramName]; ok {
 		return param.Value, nil
 	}
-	return nil, nil
+	return device.GetNestedValue(paramName), nil
 }
 
 // escapeTagSegment meng-encode tag untuk dipakai sebagai segmen path NBI.
